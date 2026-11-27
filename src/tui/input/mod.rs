@@ -224,4 +224,145 @@ mod tests {
         assert_eq!(cp.input, "undo");
         assert_eq!(cp.cursor, 4);
     }
+
+    // --- archived tasks: viewing, and reaching them by `J` --------------
+
+    use crate::tui::app::View;
+
+    const ARCHIVE_A: &str = "# Archive — a\n\n- [x] `A-900` Old work\n  - added: 2026-01-01\n  - note:\n    done long ago\n";
+
+    fn app_with_archive(dir: &std::path::Path) -> App {
+        let app = app_on_disk(dir);
+        let archive = app.project.frame_dir.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("a.md"), ARCHIVE_A).unwrap();
+        app
+    }
+
+    fn jump(app: &mut App, typed: &str) {
+        handle_key(app, KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+        handle_paste(app, typed);
+        handle_key(app, KeyEvent::from(KeyCode::Enter));
+    }
+
+    #[test]
+    fn jump_opens_an_archived_task_read_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        app.view = View::Track(0);
+
+        jump(&mut app, "a-900");
+
+        assert_eq!(app.view, View::ArchivedDetail);
+        let a = app.archived_detail.as_ref().expect("archived task loaded");
+        assert_eq!(a.task.id.as_deref(), Some("A-900"));
+        assert_eq!(a.file, "archive/a.md");
+        assert!(!app.status_is_error);
+    }
+
+    #[test]
+    fn edit_and_state_keys_do_nothing_to_an_archived_task() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        app.view = View::Track(0);
+        jump(&mut app, "A-900");
+        let before = std::fs::read_to_string(app.project.frame_dir.join("archive/a.md")).unwrap();
+
+        for c in ['e', 'x', 'o', 'b', '~', ' ', 'n', 't', 'd', '@', 'a', 'm'] {
+            handle_key(&mut app, key(c));
+            assert_eq!(app.mode, Mode::Navigate, "{c:?} must not start an edit");
+            assert_eq!(
+                app.view,
+                View::ArchivedDetail,
+                "{c:?} must not leave the view"
+            );
+        }
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        );
+        assert!(app.dep_popup.is_none());
+
+        assert_eq!(
+            std::fs::read_to_string(app.project.frame_dir.join("archive/a.md")).unwrap(),
+            before
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn esc_returns_to_the_view_the_archived_task_was_opened_from() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        app.open_detail("a".into(), "A-001".into());
+        let crumbs = app.detail_state.as_ref().unwrap().return_view.clone();
+
+        jump(&mut app, "A-900");
+        assert_eq!(app.view, View::ArchivedDetail);
+        handle_key(&mut app, KeyEvent::from(KeyCode::Esc));
+
+        assert_eq!(
+            app.view,
+            View::Detail {
+                track_id: "a".into(),
+                task_id: "A-001".into()
+            }
+        );
+        assert_eq!(app.detail_state.as_ref().unwrap().return_view, crumbs);
+        assert!(app.archived_detail.is_none());
+    }
+
+    /// The suggestions match titles too, so the highlighted one can be a task
+    /// that merely mentions the typed ID. A full ID must win over that.
+    #[test]
+    fn a_typed_id_beats_a_suggestion_whose_title_mentions_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        // A-000 sorts first and its title names both IDs.
+        let track = "# A\n\n## Backlog\n\n- [ ] `A-000` follow-up to A-001 and A-900\n- [ ] `A-001` One\n\n## Done\n";
+        std::fs::write(app.project.frame_dir.join("tracks/a.md"), track).unwrap();
+        app.project.tracks = vec![("a".into(), crate::parse::parse_track(track))];
+        app.view = View::Track(0);
+
+        jump(&mut app, "A-001");
+        assert_eq!(get_cursor_task_id(&mut app).as_deref(), Some("A-001"));
+
+        jump(&mut app, "A-900");
+        assert_eq!(app.view, View::ArchivedDetail, "the archive, not A-000");
+    }
+
+    #[test]
+    fn a_partial_id_still_completes_to_a_live_task() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        app.view = View::Track(0);
+
+        jump(&mut app, "A-00");
+
+        assert_eq!(app.view, View::Track(0));
+        assert_eq!(get_cursor_task_id(&mut app).as_deref(), Some("A-001"));
+    }
+
+    #[test]
+    fn an_id_in_no_track_or_archive_says_so() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_archive(tmp.path());
+        app.view = View::Track(0);
+
+        jump(&mut app, "A-777");
+
+        assert_eq!(app.view, View::Track(0));
+        assert!(app.status_is_error);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("any track or archive")
+        );
+    }
 }

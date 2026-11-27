@@ -15,6 +15,8 @@ All notable changes to frame will be documented in this file.
 
 ### Added
 
+- **The TUI opens archived tasks, read-only.** `Enter` on an archive result in project search (`S`), and `J` with the ID of a task that is only in an archive, open it in the detail layout with a breadcrumb naming the archive file. Only reading is bound; edit and state keys say the task is read-only, and `Esc` returns to where it was opened from.
+
 - **`fr clean` names the files it changed.** It closes with the list and says what it is:
 
   ```
@@ -231,6 +233,8 @@ All notable changes to frame will be documented in this file.
   `--json` changes key order only — no keys added, removed or retyped. A consumer using a JSON parser is unaffected; one reading the bytes positionally is not.
 
 ### Fixed
+
+- **`J` jumps to the ID you typed.** Enter took the highlighted suggestion whenever one existed, and suggestions match titles too, so typing `A-001` could land on `A-000  follow-up to A-001`. A full ID now wins, the start of an ID still completes, and anything else still takes the suggestion.
 
 - **Pasting into the TUI's `/` and `S` search prompts and the `>` command palette works.** Paste used to reach only the inline editors, so it did nothing in these prompts. Pasted text is added as if typed, with newlines turned into spaces.
 

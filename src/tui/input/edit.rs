@@ -7,7 +7,7 @@ use crate::util::unicode;
 
 use crate::tui::app::{
     App, AutocompleteKind, AutocompleteState, DetailRegion, EditHistory, EditTarget, FlatItem,
-    Mode, RepeatEditRegion, RepeatableAction, View, resolve_task_from_flat,
+    JumpPick, Mode, RepeatEditRegion, RepeatableAction, View, resolve_task_from_flat,
 };
 use crate::tui::fields;
 use crate::tui::undo::Operation;
@@ -730,7 +730,9 @@ pub(super) fn handle_edit(app: &mut App, key: KeyEvent) {
             (_, KeyCode::Enter) => {
                 // Accept autocomplete if a candidate is selected AND the user is
                 // actually completing a partial word (not just confirming an already-typed entry)
-                if let Some(ac) = &app.autocomplete
+                if matches!(app.edit_target, Some(EditTarget::JumpTo)) {
+                    resolve_jump_input(app);
+                } else if let Some(ac) = &app.autocomplete
                     && let Some(entry) = ac.selected_entry()
                 {
                     let filter = autocomplete_filter_text(&app.edit_buffer, ac.kind);
@@ -1608,8 +1610,13 @@ pub(super) fn confirm_edit(app: &mut App) {
                 // Fall back to detail view if the task exists in any track.
                 if let Some(track_id) = app.find_task_track_id(&task_id) {
                     app.open_detail(track_id, task_id);
-                } else {
-                    app.status_message = Some(format!("task {} not found", task_id));
+                } else if !app.open_archived_detail(&task_id, None) {
+                    // Archives are read only here, once nothing live matched:
+                    // a healthy jump never opens one.
+                    app.status_message = Some(format!(
+                        "task {} not found in any track or archive",
+                        task_id
+                    ));
                     app.status_is_error = true;
                 }
             }
@@ -3003,6 +3010,11 @@ pub(super) fn switch_tab(app: &mut App, direction: i32) {
                 .position(|id| id == track_id)
                 .unwrap_or(0)
         }
+        View::ArchivedDetail => app
+            .archived_detail
+            .as_ref()
+            .and_then(|a| app.active_track_ids.iter().position(|id| id == &a.track_id))
+            .unwrap_or(0),
         View::Tracks => total_tracks,
         View::Board => total_tracks + 1,
         View::Inbox => total_tracks + 2,
@@ -3107,6 +3119,24 @@ pub(super) fn update_autocomplete_filter(app: &mut App) {
 }
 
 /// Accept the currently selected autocomplete entry
+/// Settle the jump prompt's buffer on one ID before Enter confirms it. See
+/// [`App::jump_pick`]; the archive is read only to break the one tie it leaves:
+/// a full archived ID that is also the start of a live one (`BAC-b425`
+/// archived, `BAC-b4251` live) means the archived task, not a completion.
+fn resolve_jump_input(app: &mut App) {
+    match app.jump_pick() {
+        JumpPick::Exact(id) => app.edit_buffer = id,
+        JumpPick::CompleteId => {
+            let typed = app.edit_buffer.trim().to_string();
+            if !app.archive_holds(&typed) {
+                autocomplete_accept(app);
+            }
+        }
+        JumpPick::Archive => {}
+        JumpPick::Suggestion => autocomplete_accept(app),
+    }
+}
+
 pub(super) fn autocomplete_accept(app: &mut App) {
     let (selected, kind) = match &app.autocomplete {
         Some(ac) => match ac.selected_entry() {

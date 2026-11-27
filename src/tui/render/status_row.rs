@@ -119,7 +119,12 @@ pub fn render_status_row(frame: &mut Frame, app: &App, area: Rect) {
             let hint = if is_filter_tag {
                 "Enter select  Esc cancel"
             } else if is_jump_to {
-                "Enter jump  Esc cancel"
+                // Nothing live matches what is typed: Enter will read the archives.
+                if app.jump_pick() == crate::tui::app::JumpPick::Archive {
+                    "Enter look in archives  Esc cancel"
+                } else {
+                    "Enter jump  Esc cancel"
+                }
             } else {
                 "Enter confirm  Esc cancel"
             };

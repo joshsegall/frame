@@ -451,8 +451,8 @@ fn cmd_show(args: ShowArgs, json: bool) -> Result<(), Box<dyn std::error::Error>
 
     // `fr clean` moves a done task out of its track, and `fr track archive`
     // moves a whole track; either way the task is still in the project and
-    // `fr show` is the only surface that can read it — the TUI's own archive
-    // hits are read-only stubs. Not finding it here was the bug.
+    // `fr show` reads it (as the TUI's read-only archived view does). Not
+    // finding it here was the bug.
     if !args.no_archive {
         for list in project_io::archived_task_lists(&project.frame_dir) {
             if let Some(task) = find_task_by_id(&list.tasks, &args.id) {

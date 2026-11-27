@@ -43,6 +43,11 @@ pub enum View {
     Recent,
     /// Detail view for a single task
     Detail { track_id: String, task_id: String },
+    /// Read-only detail view for a task that lives in an archive file. The
+    /// task itself is in [`App::archived_detail`]: it is not in `project`, so
+    /// nothing that resolves a task through the live tracks can reach it, and
+    /// a live task holding the same ID can never be edited by mistake.
+    ArchivedDetail,
     /// Project-wide search results
     Search,
 }
@@ -309,6 +314,51 @@ pub struct AutocompleteState {
     pub visible: bool,
 }
 
+impl DetailState {
+    /// A fresh, non-editing detail state on `region`.
+    pub fn new(region: DetailRegion, regions: Vec<DetailRegion>, return_view: ReturnView) -> Self {
+        DetailState {
+            region,
+            scroll_offset: 0,
+            regions,
+            return_view,
+            editing: false,
+            edit_buffer: String::new(),
+            edit_cursor_line: 0,
+            edit_cursor_col: 0,
+            edit_original: String::new(),
+            subtask_cursor: 0,
+            flat_subtask_ids: Vec::new(),
+            multiline_selection_anchor: None,
+            note_h_scroll: 0,
+            sticky_col: None,
+            total_lines: 0,
+            note_view_line: None,
+            note_header_line: None,
+            note_content_end: 0,
+            regions_populated: Vec::new(),
+        }
+    }
+}
+
+/// An archived task by ID, searching subtasks too. Case-insensitive, because
+/// an ID typed at the jump prompt has no live entry to autocomplete it from.
+fn find_archived_in<'a>(tasks: &'a [Task], id: &str) -> Option<&'a Task> {
+    for task in tasks {
+        if task
+            .id
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(id))
+        {
+            return Some(task);
+        }
+        if let Some(found) = find_archived_in(&task.subtasks, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl AutocompleteState {
     pub fn new(kind: AutocompleteKind, candidates: Vec<String>) -> Self {
         let filtered = candidates.clone();
@@ -406,6 +456,36 @@ pub enum ReturnView {
     Track(usize),
     Recent,
     Board,
+}
+
+/// See [`App::jump_pick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpPick {
+    /// A live task has exactly this ID (canonical case): jump to it.
+    Exact(String),
+    /// What is typed begins the highlighted suggestion's ID: complete it.
+    CompleteId,
+    /// ID-shaped, and no live ID begins with it: look in the archives.
+    Archive,
+    /// Not an ID: take the highlighted suggestion, as a title search.
+    Suggestion,
+}
+
+/// The archived task [`View::ArchivedDetail`] shows, read from an archive
+/// file when the view opened, and where to go back to.
+#[derive(Debug, Clone)]
+pub struct ArchivedDetail {
+    /// The track it was archived from.
+    pub track_id: String,
+    /// The file holding it, relative to `frame/` (`archive/<track>.md` or
+    /// `archive/_tracks/<track>.md`).
+    pub file: String,
+    pub task: Task,
+    /// The view Esc returns to.
+    pub return_view: View,
+    /// When opened from a live detail view: its state and breadcrumb stack,
+    /// put back as they were on Esc.
+    pub return_detail: Option<(DetailState, Vec<(String, String)>)>,
 }
 
 /// State for the detail view
@@ -1465,6 +1545,8 @@ pub struct App {
     pub detail_state: Option<DetailState>,
     /// Stack of (track_id, task_id) for parent breadcrumbs when drilling into subtasks
     pub detail_stack: Vec<(String, String)>,
+    /// The task [`View::ArchivedDetail`] shows; `None` in every other view.
+    pub archived_detail: Option<ArchivedDetail>,
     /// Autocomplete state (active during EDIT mode for certain fields)
     pub autocomplete: Option<AutocompleteState>,
     /// Screen position (x, y) where the edit text area starts, used to anchor autocomplete dropdown
@@ -1680,6 +1762,7 @@ impl App {
             baselines: HashMap::new(),
             detail_state: None,
             detail_stack: Vec::new(),
+            archived_detail: None,
             autocomplete: None,
             autocomplete_anchor: None,
             edit_history: None,
@@ -4567,6 +4650,7 @@ impl App {
     pub fn close_detail_fully(&mut self) {
         self.detail_state = None;
         self.detail_stack.clear();
+        self.archived_detail = None;
     }
 
     /// Open the detail view for a task
@@ -4606,28 +4690,124 @@ impl App {
 
         let initial_region = regions.first().copied().unwrap_or(DetailRegion::Title);
 
-        self.detail_state = Some(DetailState {
-            region: initial_region,
-            scroll_offset: 0,
-            regions,
-            return_view,
-            editing: false,
-            edit_buffer: String::new(),
-            edit_cursor_line: 0,
-            edit_cursor_col: 0,
-            edit_original: String::new(),
-            subtask_cursor: 0,
-            flat_subtask_ids: Vec::new(),
-            multiline_selection_anchor: None,
-            note_h_scroll: 0,
-            sticky_col: None,
-            total_lines: 0,
-            note_view_line: None,
-            note_header_line: None,
-            note_content_end: 0,
-            regions_populated: Vec::new(),
-        });
+        self.detail_state = Some(DetailState::new(initial_region, regions, return_view));
         self.view = View::Detail { track_id, task_id };
+    }
+
+    /// Open the read-only view of an archived task. `prefer_track` picks the
+    /// archive to read when it is known (a search hit names one); otherwise the
+    /// first archive holding the ID wins, in the order `fr show` reads them.
+    /// Returns false, changing nothing, when no archive holds it.
+    pub fn open_archived_detail(&mut self, task_id: &str, prefer_track: Option<&str>) -> bool {
+        let lists = crate::io::project_io::archived_task_lists(&self.project.frame_dir);
+        let found = prefer_track
+            .and_then(|t| {
+                lists
+                    .iter()
+                    .filter(|l| l.track_id == t)
+                    .find_map(|l| find_archived_in(&l.tasks, task_id).map(|task| (l, task)))
+            })
+            .or_else(|| {
+                lists
+                    .iter()
+                    .find_map(|l| find_archived_in(&l.tasks, task_id).map(|task| (l, task)))
+            });
+        let Some((list, task)) = found else {
+            return false;
+        };
+
+        let regions = Self::build_detail_regions(task);
+        let region = regions.first().copied().unwrap_or(DetailRegion::Title);
+        let archived = ArchivedDetail {
+            track_id: list.track_id.clone(),
+            file: list.file.clone(),
+            task: task.clone(),
+            return_view: match &self.view {
+                View::ArchivedDetail => self
+                    .archived_detail
+                    .as_ref()
+                    .map(|a| a.return_view.clone())
+                    .unwrap_or(View::Track(0)),
+                v => v.clone(),
+            },
+            return_detail: match &self.view {
+                View::Detail { .. } => self
+                    .detail_state
+                    .take()
+                    .map(|ds| (ds, std::mem::take(&mut self.detail_stack))),
+                View::ArchivedDetail => self
+                    .archived_detail
+                    .as_mut()
+                    .and_then(|a| a.return_detail.take()),
+                _ => None,
+            },
+        };
+        self.detail_stack.clear();
+        self.detail_state = Some(DetailState::new(region, regions, ReturnView::Track(0)));
+        self.archived_detail = Some(archived);
+        self.view = View::ArchivedDetail;
+        true
+    }
+
+    /// What Enter at the jump prompt should do with what is typed, decided
+    /// against the live suggestions alone (no archive is read here).
+    ///
+    /// The suggestions match titles as well as IDs, so the highlighted one is
+    /// not necessarily the task typed: `BAC-b425` also matches a live task
+    /// titled "fix BAC-b425 regression". An ID typed in full must not be
+    /// redirected to that, and an ID with no live task belongs to the archives.
+    pub fn jump_pick(&self) -> JumpPick {
+        let typed = self.edit_buffer.trim();
+        let ac = match &self.autocomplete {
+            Some(ac) if !typed.is_empty() && !typed.contains(char::is_whitespace) => ac,
+            _ => return JumpPick::Suggestion,
+        };
+        let id_of = |entry: &str| entry.split_whitespace().next().unwrap_or("").to_string();
+        if let Some(id) = ac
+            .candidates
+            .iter()
+            .map(|c| id_of(c))
+            .find(|id| id.eq_ignore_ascii_case(typed))
+        {
+            return JumpPick::Exact(id);
+        }
+        let lower = typed.to_lowercase();
+        if ac
+            .selected_entry()
+            .is_some_and(|e| id_of(e).to_lowercase().starts_with(&lower))
+        {
+            return JumpPick::CompleteId;
+        }
+        // ID-shaped: a prefix, a dash, something after it.
+        if typed
+            .split_once('-')
+            .is_some_and(|(p, rest)| !p.is_empty() && !rest.is_empty())
+        {
+            return JumpPick::Archive;
+        }
+        JumpPick::Suggestion
+    }
+
+    /// Whether any archive holds `task_id`. Reads every archive file.
+    pub fn archive_holds(&self, task_id: &str) -> bool {
+        crate::io::project_io::archived_task_lists(&self.project.frame_dir)
+            .iter()
+            .any(|l| find_archived_in(&l.tasks, task_id).is_some())
+    }
+
+    /// Leave the archived-task view for the view it was opened from.
+    pub fn close_archived_detail(&mut self) {
+        let Some(archived) = self.archived_detail.take() else {
+            return;
+        };
+        match archived.return_detail {
+            Some((ds, stack)) => {
+                self.detail_state = Some(ds);
+                self.detail_stack = stack;
+            }
+            None => self.detail_state = None,
+        }
+        self.view = archived.return_view;
     }
 
     /// Build the flat list of visible items for a track view
@@ -5137,6 +5317,13 @@ pub fn save_ui_state(app: &App) {
             .as_ref()
             .map(|sr| sr.return_view.clone())
             .unwrap_or(View::Recent)
+    } else if app.view == View::ArchivedDetail {
+        // Not restorable (the task is read off an archive on open): save the
+        // view it was opened from.
+        app.archived_detail
+            .as_ref()
+            .map(|a| a.return_view.clone())
+            .unwrap_or(View::Recent)
     } else {
         app.view.clone()
     };
@@ -5146,6 +5333,8 @@ pub fn save_ui_state(app: &App) {
             app.active_track_ids.get(*idx).cloned().unwrap_or_default(),
         ),
         View::Detail { track_id, .. } => ("track".to_string(), track_id.clone()),
+        // A return view is never itself the archived view; recent is a safe floor.
+        View::ArchivedDetail => ("recent".to_string(), String::new()),
         View::Tracks => ("tracks".to_string(), String::new()),
         View::Board => ("board".to_string(), String::new()),
         View::Inbox => ("inbox".to_string(), String::new()),

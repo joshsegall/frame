@@ -1365,7 +1365,7 @@ pub(super) fn move_cursor(app: &mut App, delta: i32) {
 
             state.cursor = new_cursor;
         }
-        View::Detail { .. } => {
+        View::Detail { .. } | View::ArchivedDetail => {
             detail_move_region(app, delta);
         }
         View::Tracks => {
@@ -1650,7 +1650,7 @@ pub(super) fn jump_to_top(app: &mut App) {
             state.cursor = first;
             state.scroll_offset = 0;
         }
-        View::Detail { .. } => {
+        View::Detail { .. } | View::ArchivedDetail => {
             if let Some(ds) = &mut app.detail_state {
                 ds.region = ds.regions.first().copied().unwrap_or(DetailRegion::Title);
                 ds.scroll_offset = 0;
@@ -1712,7 +1712,7 @@ pub(super) fn jump_to_bottom(app: &mut App) {
             let state = app.get_track_state(&track_id);
             state.cursor = target;
         }
-        View::Detail { .. } => {
+        View::Detail { .. } | View::ArchivedDetail => {
             if let Some(ds) = &mut app.detail_state {
                 let has_subtasks = ds.regions.contains(&DetailRegion::Subtasks);
                 let has_note = ds.regions.contains(&DetailRegion::Note);

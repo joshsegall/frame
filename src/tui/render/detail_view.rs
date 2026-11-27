@@ -22,8 +22,15 @@ use super::push_highlighted_spans;
 
 /// Render the detail view for a single task
 pub fn render_detail_view(frame: &mut Frame, app: &mut App, area: Rect) {
-    let (track_id, task_id) = match &app.view {
-        View::Detail { track_id, task_id } => (track_id.clone(), task_id.clone()),
+    // An archived task is read from `app.archived_detail`, never from the live
+    // tracks — a live task reusing its ID must not be what this view shows.
+    let archived = matches!(app.view, View::ArchivedDetail);
+    let (track_id, task_id) = match (&app.view, &app.archived_detail) {
+        (View::Detail { track_id, task_id }, _) => (track_id.clone(), task_id.clone()),
+        (View::ArchivedDetail, Some(a)) => (
+            a.track_id.clone(),
+            a.task.id.as_deref().unwrap_or("").to_string(),
+        ),
         _ => return,
     };
 
@@ -31,26 +38,30 @@ pub fn render_detail_view(frame: &mut Frame, app: &mut App, area: Rect) {
     // refreshing the cache needs `&mut app`. The extra lookup is a tree walk; the
     // call it guards is a subprocess.
     let ignored_refs: std::collections::HashSet<String> = {
-        let values = App::find_track_in_project(&app.project, &track_id)
-            .and_then(|t| task_ops::find_task_in_track(t, &task_id))
-            .map(ref_and_spec_values)
-            .unwrap_or_default();
+        let values = if archived {
+            app.archived_detail
+                .as_ref()
+                .map(|a| ref_and_spec_values(&a.task))
+                .unwrap_or_default()
+        } else {
+            App::find_track_in_project(&app.project, &track_id)
+                .and_then(|t| task_ops::find_task_in_track(t, &task_id))
+                .map(ref_and_spec_values)
+                .unwrap_or_default()
+        };
         app.ignored_ref_values(&values).clone()
     };
 
-    let track = match App::find_track_in_project(&app.project, &track_id) {
-        Some(t) => t,
-        None => {
-            let empty = Paragraph::new(" Task not found")
-                .style(Style::default().fg(app.theme.dim).bg(app.theme.background));
-            frame.render_widget(empty, area);
-            return;
-        }
+    let live_task = if archived {
+        None
+    } else {
+        App::find_track_in_project(&app.project, &track_id)
+            .and_then(|track| task_ops::find_task_in_track(track, &task_id))
     };
-
-    let task = match task_ops::find_task_in_track(track, &task_id) {
-        Some(t) => t,
-        None => {
+    let task: &Task = match (live_task, &app.archived_detail) {
+        (Some(t), _) => t,
+        (None, Some(a)) if archived => &a.task,
+        _ => {
             let empty = Paragraph::new(" Task not found")
                 .style(Style::default().fg(app.theme.dim).bg(app.theme.background));
             frame.render_widget(empty, area);
@@ -146,18 +157,23 @@ pub fn render_detail_view(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut crumb_spans: Vec<Span> = Vec::new();
         crumb_spans.push(Span::styled("   ", Style::default().bg(bg)));
 
-        // First crumb: origin view label
-        let origin_label = match app
-            .detail_state
-            .as_ref()
-            .map(|ds| &ds.return_view)
-            .unwrap_or(&ReturnView::Track(0))
-        {
-            ReturnView::Recent => "Recent".to_string(),
-            ReturnView::Board => "Board".to_string(),
-            ReturnView::Track(idx) => {
-                let tid = app.active_track_ids.get(*idx).cloned().unwrap_or_default();
-                app.track_prefix(&tid).unwrap_or(&tid).to_string()
+        // First crumb: origin view label — for an archived task, where it is
+        // archived and that it cannot be edited here.
+        let origin_label = if let Some(a) = app.archived_detail.as_ref().filter(|_| archived) {
+            format!("archive: {} (frame/{}) · read-only", a.track_id, a.file)
+        } else {
+            match app
+                .detail_state
+                .as_ref()
+                .map(|ds| &ds.return_view)
+                .unwrap_or(&ReturnView::Track(0))
+            {
+                ReturnView::Recent => "Recent".to_string(),
+                ReturnView::Board => "Board".to_string(),
+                ReturnView::Track(idx) => {
+                    let tid = app.active_track_ids.get(*idx).cloned().unwrap_or_default();
+                    app.track_prefix(&tid).unwrap_or(&tid).to_string()
+                }
             }
         };
         crumb_spans.push(Span::styled(origin_label, dim_style));
@@ -1775,6 +1791,41 @@ mod tests {
     use super::*;
     use crate::tui::render::test_helpers::*;
     use insta::assert_snapshot;
+
+    /// The archived view shows the archived task and says where it is, even
+    /// when a live task reuses its ID (the pair `fr check` reports).
+    #[test]
+    fn archived_detail_shows_the_archived_task_and_its_file() {
+        use crate::tui::app::{ArchivedDetail, DetailState};
+        let live = "# Test\n\n## Backlog\n\n- [ ] `T-1` Live reuse of the id\n\n## Done\n";
+        let archived = crate::parse::parse_track(
+            "# Test\n\n## Done\n\n- [x] `T-1` The archived original\n  - note: finished\n",
+        );
+        let task = archived.done()[0].clone();
+        let mut app = app_with_track(live);
+        let regions = App::build_detail_regions(&task);
+        app.detail_state = Some(DetailState::new(regions[0], regions, ReturnView::Track(0)));
+        app.archived_detail = Some(ArchivedDetail {
+            track_id: "test".into(),
+            file: "archive/test.md".into(),
+            task,
+            return_view: View::Track(0),
+            return_detail: None,
+        });
+        app.view = View::ArchivedDetail;
+
+        let output = render_to_string(TERM_W, TERM_H, |frame, area| {
+            render_detail_view(frame, &mut app, area);
+        });
+
+        assert!(
+            output.contains("archive: test (frame/archive/test.md) · read-only"),
+            "{output}"
+        );
+        assert!(output.contains("The archived original"), "{output}");
+        assert!(output.contains("finished"), "{output}");
+        assert!(!output.contains("Live reuse"), "{output}");
+    }
 
     #[test]
     fn basic_task_detail() {

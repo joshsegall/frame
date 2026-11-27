@@ -138,6 +138,10 @@ pub(super) fn handle_navigate(app: &mut App, key: KeyEvent) {
         }
     }
 
+    if app.view == View::ArchivedDetail && handle_archived_detail(app, key) {
+        return;
+    }
+
     match (key.modifiers, key.code) {
         // Quit: Ctrl+Q
         (m, KeyCode::Char('q')) if m.contains(KeyModifiers::CONTROL) => {
@@ -705,6 +709,46 @@ pub(super) fn handle_navigate(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// Keys in the read-only archived-task view. An allow-list, not a deny-list:
+/// the ordinary navigate handler binds most letters to an edit or a state
+/// change, so only movement, Esc, and keys that open a prompt or leave the view
+/// are let through to it (returning `false`). Every other key is consumed here.
+fn handle_archived_detail(app: &mut App, key: KeyEvent) -> bool {
+    match (key.modifiers, key.code) {
+        (_, KeyCode::Esc) => app.close_archived_detail(),
+        (KeyModifiers::NONE, KeyCode::Up | KeyCode::Char('k')) => move_cursor(app, -1),
+        (KeyModifiers::NONE, KeyCode::Down | KeyCode::Char('j')) => move_cursor(app, 1),
+        (KeyModifiers::NONE, KeyCode::Char('g') | KeyCode::Home) => jump_to_top(app),
+        (KeyModifiers::SHIFT, KeyCode::Char('G')) | (KeyModifiers::NONE, KeyCode::End) => {
+            jump_to_bottom(app)
+        }
+        (KeyModifiers::NONE, KeyCode::Tab) => {
+            switch_tab(app, 1);
+            app.close_detail_fully();
+        }
+        (KeyModifiers::SHIFT, KeyCode::BackTab) => {
+            switch_tab(app, -1);
+            app.close_detail_fully();
+        }
+        // Prompts and popups over this view, quitting, and switching view
+        // (each of which calls `close_detail_fully`, clearing the archived task).
+        (KeyModifiers::SHIFT, KeyCode::Char('J' | 'S' | 'Q' | 'P' | 'K')) => return false,
+        (_, KeyCode::Char('?')) => return false,
+        (m, KeyCode::Char('q')) if m.contains(KeyModifiers::CONTROL) => return false,
+        (KeyModifiers::NONE, KeyCode::Char('1'..='9' | 'i' | 'r' | '0' | '`')) => return false,
+        (_, KeyCode::Char(_) | KeyCode::Enter) => {
+            let id = app
+                .archived_detail
+                .as_ref()
+                .and_then(|a| a.task.id.as_deref().map(str::to_string))
+                .unwrap_or_default();
+            app.status_message = Some(format!("{id} is archived — read-only"));
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Jump from search results to the selected task/inbox item
 fn search_result_jump(app: &mut App) {
     let item = match &app.project_search_results {
@@ -728,7 +772,11 @@ fn search_result_jump(app: &mut App) {
             app.inbox_cursor = idx.min(count.saturating_sub(1));
         }
         crate::tui::app::SearchResultKind::Archive { track_id } => {
-            app.status_message = Some(format!("Archive task: {} (read-only)", track_id));
+            if !app.open_archived_detail(&item.task_id, Some(track_id)) {
+                // Read when the search ran; gone from the archive since.
+                app.status_message = Some(format!("{} is no longer in an archive", item.task_id));
+                app.status_is_error = true;
+            }
         }
     }
 }
@@ -813,11 +861,9 @@ pub(super) fn begin_filter_tag_select(app: &mut App) {
 
 /// Begin jump-to-task prompt: enter Edit mode with task ID autocomplete
 pub(super) fn begin_jump_to(app: &mut App) {
+    // No live candidates is not a reason to refuse: an archived ID can still be
+    // typed, and Enter looks it up in the archives.
     let candidates = app.collect_active_track_task_ids();
-    if candidates.is_empty() {
-        app.status_message = Some("no tasks to jump to".to_string());
-        return;
-    }
     app.mode = Mode::Edit;
     app.edit_buffer = String::new();
     app.edit_cursor = 0;

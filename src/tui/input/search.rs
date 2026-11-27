@@ -1054,7 +1054,7 @@ pub(super) fn execute_search_dir(app: &mut App, direction: i32) {
         View::Tracks => search_in_tracks_view(app, &re, direction),
         View::Inbox => search_in_inbox(app, &re, direction),
         View::Recent => search_in_recent(app, &re, direction),
-        View::Board | View::Search => {} // View search not applicable
+        View::Board | View::Search | View::ArchivedDetail => {} // View search not applicable
     }
 }
 
@@ -1650,7 +1650,7 @@ pub(super) fn count_matches_for_pattern(app: &App, re: &Regex) -> usize {
             }
             matched_done_ids.len()
         }
-        View::Board | View::Search => 0,
+        View::Board | View::Search | View::ArchivedDetail => 0,
     }
 }
 

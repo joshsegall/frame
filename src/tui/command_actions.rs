@@ -182,7 +182,7 @@ pub fn current_context(view: &View) -> ViewContext {
         View::Recent => ViewContext::RecentView,
         View::Tracks => ViewContext::TracksView,
         View::Board => ViewContext::Global,
-        View::Search => ViewContext::Global,
+        View::Search | View::ArchivedDetail => ViewContext::Global,
     }
 }
 

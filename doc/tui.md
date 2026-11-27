@@ -355,7 +355,13 @@ With selection active (Select mode):
 - View search (`/`) is independent from project search (`S`). They do not interact.
 - After jumping to a task with `Enter`, pressing `Esc` returns to the search results.
 - View-switching keys (`1`-`9`, `Tab`, `i`, `r`, `0`) dismiss search results.
-- Archive results are displayed dimmed; `Enter` on an archive result shows a status message.
+- Archive results are displayed dimmed; `Enter` on an archive result opens it in the [archived task view](#archived-task-view).
+
+### Archived Task View
+
+A task `fr clean` moved to `frame/archive/<track>.md`, or one in a track archived whole under `frame/archive/_tracks/`, opens read-only: from `Enter` on an archive result in project search, or from `J` when no live task has the ID. It is the detail view's layout with a breadcrumb naming the archive, `archive: <track> (frame/archive/<track>.md) · read-only`.
+
+Only reading is bound. `▲▼`/`jk` move between regions, `g`/`G` go to the top and bottom, and `Esc` returns to the view it was opened from, including a live detail view with its breadcrumbs. `J`, `S`, `?`, `QQ` and the view-switching keys work as they do anywhere else. Every other key, edits and state changes included, does nothing except say the task is read-only. What is on screen is the archive as read when the view opened; a live task that reuses the ID is never shown or touched from here.
 
 ### Detail View — Navigate Mode
 
@@ -703,7 +709,12 @@ Selection persists when opening Detail view (`Enter`) and returning (`Esc`). Sel
 
 ### Jump to Task (`J`)
 
-Opens an ID search prompt with autocomplete showing all task IDs and titles. Enter jumps to the matching task, switching tracks if needed.
+Opens an ID search prompt with autocomplete showing all live task IDs and titles. Enter jumps to the matching task, switching tracks if needed. Enter resolves what is typed in this order:
+
+1. **A full live ID** jumps to that task (case-insensitive), even when the highlighted suggestion is a different task whose title mentions it.
+2. **The start of a live ID** completes to the highlighted suggestion. The exception is a typed ID that is itself an archived task (`BAC-b425` archived, `BAC-b4251` live), which opens the archived task.
+3. **Anything else shaped like an ID** (`PREFIX-…`) is looked up in the archives and opens in the [archived task view](#archived-task-view). The hint reads `Enter look in archives` when this is what Enter will do. Archive files are read only in this case.
+4. **Anything else** takes the highlighted suggestion, so the prompt still works as a title search.
 
 ### Repeat Action (`.`)
 

@@ -217,7 +217,22 @@ fn build_columns(view: &View) -> (Vec<HelpEntry>, Vec<HelpEntry>) {
         View::Recent => build_recent_columns(),
         View::Board => build_board_columns(),
         View::Search => build_search_columns(),
+        View::ArchivedDetail => build_archived_detail_columns(),
     }
+}
+
+fn build_archived_detail_columns() -> (Vec<HelpEntry>, Vec<HelpEntry>) {
+    let mut left = vec![
+        HelpEntry::Header("Archived task (read-only)".into()),
+        HelpEntry::Binding("\u{25B2}\u{25BC}/jk".into(), "Move region".into()),
+        HelpEntry::Binding("g/G".into(), "Top / bottom".into()),
+        HelpEntry::Binding("Esc".into(), "Back".into()),
+        HelpEntry::Binding("J".into(), "Jump to task".into()),
+        HelpEntry::Binding("S".into(), "Project search".into()),
+        HelpEntry::Blank,
+    ];
+    left.extend(views_entries(true));
+    (left, Vec::new())
 }
 
 /// Standard "Views" section entries, identical across overlays.
