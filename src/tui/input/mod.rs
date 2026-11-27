@@ -11,6 +11,8 @@ mod select;
 mod tracks;
 mod triage;
 
+#[cfg(test)]
+use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::app::{App, DetailRegion, Mode};
@@ -81,9 +83,29 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
 /// Handle a bracketed paste event (terminal sends pasted text as a single string).
 /// Only active in Edit mode — inserts at cursor with a single undo snapshot.
+/// A paste flattened for a one-line input: newlines become spaces, CRs go.
+fn single_line(text: &str) -> String {
+    text.replace('\n', " ").replace('\r', "")
+}
+
 pub fn handle_paste(app: &mut App, text: &str) {
-    if app.mode != Mode::Edit || text.is_empty() {
+    if text.is_empty() {
         return;
+    }
+    match app.mode {
+        Mode::Edit => {}
+        // The one-line prompts outside Edit take a paste as typed text. They
+        // keep no cursor (typing appends), so a paste appends too, and the
+        // live match count or filter is recomputed once rather than per char.
+        Mode::Search => {
+            search::paste_into_prompt(app, &single_line(text));
+            return;
+        }
+        Mode::Command => {
+            command::paste_into_palette(app, &single_line(text));
+            return;
+        }
+        _ => return,
     }
 
     // Check if we're in multi-line note editing
@@ -126,7 +148,7 @@ pub fn handle_paste(app: &mut App, text: &str) {
             eh.snapshot(&app.edit_buffer, app.edit_cursor, 0);
         }
         // Single-line: replace newlines with spaces, insert at cursor
-        let clean = text.replace('\n', " ").replace('\r', "");
+        let clean = single_line(text);
         app.delete_selection();
         app.edit_buffer.insert_str(app.edit_cursor, &clean);
         app.edit_cursor += clean.len();
@@ -135,5 +157,71 @@ pub fn handle_paste(app: &mut App, text: &str) {
             eh.snapshot(&app.edit_buffer, app.edit_cursor, 0);
         }
         update_autocomplete_filter(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::app_on_disk;
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::from(KeyCode::Char(c))
+    }
+
+    /// A paste into `/` used to be dropped: only Edit mode took one, and the
+    /// search prompts are Search mode.
+    #[test]
+    fn a_paste_lands_in_the_slash_search_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_on_disk(tmp.path());
+        handle_key(&mut app, key('/'));
+        assert_eq!(app.mode, Mode::Search);
+
+        handle_key(&mut app, key('x'));
+        handle_paste(&mut app, "A-00\n1");
+
+        assert_eq!(
+            app.search_input, "xA-00 1",
+            "appended, flattened to one line"
+        );
+        assert_eq!(
+            app.search_match_count,
+            Some(0),
+            "match count follows the paste"
+        );
+        app.search_input.clear();
+        handle_paste(&mut app, "A-001");
+        assert_eq!(app.search_match_count, Some(1));
+    }
+
+    #[test]
+    fn a_paste_lands_in_the_project_search_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_on_disk(tmp.path());
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        );
+        assert!(app.project_search_active);
+
+        handle_paste(&mut app, "BAC-b425");
+
+        assert_eq!(app.project_search_input, "BAC-b425");
+        assert!(app.search_input.is_empty(), "not the `/` buffer");
+    }
+
+    #[test]
+    fn a_paste_filters_the_command_palette() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = app_on_disk(tmp.path());
+        handle_key(&mut app, key('>'));
+        assert_eq!(app.mode, Mode::Command);
+
+        handle_paste(&mut app, "undo");
+
+        let cp = app.command_palette.as_ref().expect("palette still open");
+        assert_eq!(cp.input, "undo");
+        assert_eq!(cp.cursor, 4);
     }
 }

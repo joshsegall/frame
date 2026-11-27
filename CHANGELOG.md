@@ -232,6 +232,8 @@ All notable changes to frame will be documented in this file.
 
 ### Fixed
 
+- **Pasting into the TUI's `/` and `S` search prompts and the `>` command palette works.** Paste used to reach only the inline editors, so it did nothing in these prompts. Pasted text is added as if typed, with newlines turned into spaces.
+
 - **Archiving a done task no longer makes `fr check` fail on the tasks that depended on it.** A `dep:` now resolves against the archives as well as the live tracks, and a dep pointing into one is *satisfied*: archives hold finished work, which is the most benign state a dependency can be in.
 
   Resolving against live tracks alone made maintenance manufacture errors. `fr clean` drains a Done section past the threshold, every dep on a drained task leaves the live id set, and the **next** `fr check` reports `dangling_dep` on a project nobody has touched since — naming a dependent whose blocker the run before it had filed away, with nothing to connect the two. Found after a clean archived 28 completed tasks and left one open subtask pointing at one of them. Nothing on disk has to change to fix it, which is the tell that this was a reader's mistake rather than damage: the same project passes now.

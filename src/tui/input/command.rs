@@ -83,6 +83,18 @@ pub(super) fn handle_command(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// Append pasted text to the command palette's filter, as typing it would.
+pub(super) fn paste_into_palette(app: &mut App, text: &str) {
+    let Some(mut cp) = app.command_palette.take() else {
+        return;
+    };
+    cp.input.push_str(text);
+    cp.cursor = cp.input.len();
+    cp.selected = 0;
+    cp.update_filter(app);
+    app.command_palette = Some(cp);
+}
+
 pub(super) fn dispatch_palette_action(app: &mut App, action_id: &str, track_index: Option<usize>) {
     match action_id {
         // Global

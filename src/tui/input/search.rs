@@ -131,6 +131,25 @@ pub(super) fn handle_search(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// Append pasted text to whichever search prompt is open — `/` or `S` —
+/// exactly as typing it would, with one match-count update at the end.
+pub(super) fn paste_into_prompt(app: &mut App, text: &str) {
+    if app.project_search_active {
+        app.project_search_input.push_str(text);
+        if app.project_search_history_index.is_some() {
+            app.project_search_history_index = None;
+            app.project_search_draft.clear();
+        }
+    } else {
+        app.search_input.push_str(text);
+        if app.search_history_index.is_some() {
+            app.search_history_index = None;
+            app.search_draft.clear();
+        }
+        update_match_count(app);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Project-wide search prompt handling
 // ---------------------------------------------------------------------------
