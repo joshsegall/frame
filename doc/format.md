@@ -264,6 +264,65 @@ Written by `fr track archive`, which moves the track file there intact. It **is*
 
 Archived task IDs keep the prefix of the track they belong to; `fr track rename --prefix` renames them alongside the live ones, and `fr check` reports any left on a prefix the track no longer uses.
 
+## External Notes (`frame/notes/`)
+
+By default a task's note is a `note:` field under the task, in its track or archive file. A project can instead keep every note in **bucket files** under `frame/notes/`, so the track file is the ordered task list and nothing else. This is the *external* layout; the default is *inline*. One project uses one layout for every track and archive. `fr layout notes external` converts a project and `fr layout notes inline` converts it back (see `doc/cli.md`).
+
+### Settings
+
+```toml
+format = 2                 # written on conversion; a binary that knows a lower format refuses to write
+
+[notes]
+layout = "external"        # or "inline", which is what an absent [notes] means
+bucket_width = 50          # top-level task numbers per bucket file
+```
+
+Only `fr layout notes` changes these. Editing them by hand moves no notes, and `fr check` then reports every note as misplaced or as inline in the wrong layout.
+
+### Which file a note is in
+
+The file is computed from the task ID alone:
+
+- **Folder** — the ID's prefix: `notes/BAC/`. Not the track ID, so renaming a track touches no notes.
+- **Key** — the ID's *first* segment. A subtask's note is in its top-level task's bucket, whichever actor minted it: `BAC-b230.c1` is with `BAC-b230`.
+- **File name** — the key segment's token and a dash (nothing for the null namespace), then its number rounded down to a multiple of the width, padded to four digits: `b-0200.md`, `0050.md`, `12300.md`.
+
+At width 50, `BAC-7` is in `notes/BAC/0000.md` and `BAC-b230.c1` in `notes/BAC/b-0200.md`. A task with no ID, or an ID outside the grammar, has no bucket, so it cannot carry a note in this layout. `fr clean` gives a task an ID.
+
+A note stays in its bucket when the task changes state, moves within its track or is archived. It moves only when the task's ID changes (a cross-track move, promote, reparent, prefix rename or `fr actor merge`), and frame moves it as part of that command. A bucket exists exactly while it holds a note.
+
+### Bucket format
+
+```markdown
+<!-- Managed by fr. Change notes with `fr note`. Do not add, remove or rename headings. -->
+
+## BAC-b230
+
+Note body, as plain markdown.
+
+## BAC-b230.c1
+
+A subtask's note.
+```
+
+- The header line, then one section per note: `## <ID>`, a blank line, then the note's text exactly as `fr show` prints it, unindented.
+- Sections are sorted by ID, segment by segment, by number and then by token, so `BAC-b230.c1` comes before `BAC-b230.2`.
+- One blank line separates sections, and the file ends with a single line ending. A note never ends with a blank line, which is what makes the gap before the next heading unambiguous. A note may begin with one.
+- **Escaping.** A line in a note shaped like a delimiter (`## ` followed by a task ID and nothing else) is written with one more leading backslash, at any depth: `## BAC-1` in a note is stored as `\## BAC-1`, and `\## BAC-1` as `\\## BAC-1`. Reading removes one. The rule is per line and applies inside code fences, so a note can hold any markdown.
+- A bucket keeps its own line ending. A new one takes the ending of the project's track files.
+- For a given set of notes frame always writes the same bytes. `fr check` reports a bucket that differs, and `fr check --fix` rewrites it.
+
+### What may be edited by hand
+
+**Note text, under an existing heading.** Fixing a typo in a body is legal and nothing reports it.
+
+**Not the headings.** Adding, removing, renaming or reordering a `## ID` line, or moving a note between files, must go through `fr` (`fr note`, `fr note --replace`, and the commands that re-key tasks). Text above the first heading makes frame refuse to write that bucket until it is removed.
+
+### Merging
+
+`fr git setup` routes `frame/notes/*/*.md` to frame's merge driver, which merges a bucket section by section with the rules it applies to a note inside a track: edits far apart combine, two appends at the same point conflict, and a change wins over a removal. A conflict keeps ours, sends theirs to the recovery log and fails the merge; a bucket has no task line to hold a `conflict:` marker. A branch from before the conversion can bring inline notes back into a track file. `fr check` reports them and `fr check --fix` moves them into their buckets.
+
 ## Inbox File
 
 `inbox.md` uses a simpler format — list items with no checkboxes or IDs:

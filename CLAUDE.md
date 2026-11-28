@@ -57,6 +57,7 @@ A frame project has a `frame/` directory containing:
 - `tracks/*.md` — track files (one per track)
 - `archive/*.md` — done-task archives (per track, created by `fr clean`)
 - `archive/_tracks/` — archived whole-track files
+- `notes/<PREFIX>/*.md` — note buckets, **only in the external notes layout** (`[notes] layout = "external"`). Notes are attached on load and derived on save in `io::notes`; see `doc/architecture.md` § External Notes
 - `.lock` — advisory lock file
 - `.state.json` — TUI state (cursor, scroll, expanded sets)
 - `.actor` — this working copy's actor token (gitignored)

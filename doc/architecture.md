@@ -268,6 +268,19 @@ What it deliberately does not do is tighten containment from `root` to `root/fra
 
 **Code**: `src/ops/merge_files.rs`, `src/ops/git_setup.rs`, `src/cli/handlers/merge.rs`, `src/cli/handlers/git.rs`
 
+## External Notes
+
+The external layout (format in `doc/format.md`) changes where note bytes live and nothing else. **The in-memory model is the same in both layouts**: a task has a note as `Metadata::Note` whichever file it came from. Everything happens at the file boundary, in `io::notes` and `io::project_io`:
+
+- **Load attaches.** `load_project`, `load_archives`, `archived_task_lists` and `read_track`/`read_archive` attach each task's note from its bucket and record what they found on the `Track` or `Archive` as its `NotesBase`.
+- **Save derives.** `save_track` and `save_archive` (every archive write goes through it) write the file with notes stripped, then bring each bucket the file's tasks touch to what memory holds. No command moves a note itself, so every path that re-keys, moves or deletes a task moves its note without knowing buckets exist, including any added later.
+- **Each section is a three-way merge** against the `NotesBase`: a side that did not change gives way to one that did; both changing is a conflict that keeps the disk version and logs ours. A file loaded without its notes carries no base, and saving it touches no existing section, because it cannot tell a cleared note from one it never read. That is what makes an unattached read path safe rather than lossy.
+- **Order.** New and changed sections first, then the file, then removals. A removal is skipped while any track or archive on disk still holds the ID: the task moved, it was not deleted. An interruption can leave an extra note, which `fr check` reports and `--fix` settles, and never a missing one.
+
+`fr layout notes` (`ops::layout`) does not trust the settings. It gathers every note from everywhere it can be (inline fields, and every section of every bucket at any width), settles duplicates by one rule, and writes the target. Running it again from any intermediate state therefore gives the same result, which is how `.inflight` recovery completes it.
+
+**A running TUI re-reads the layout under the lock before every save** (`App::layout_unchanged`) and writes nothing on a mismatch. The layout command holds the lock for its whole run, so that check is the guarantee; the watcher only makes the dialog appear sooner. See `doc/tui.md` § Notes Layout Changes.
+
 ## Done Task Lifecycle
 
 Done tasks have a grace period to prevent accidental section moves:

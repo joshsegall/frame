@@ -137,6 +137,8 @@ With `--context`, each ancestor is shown with a `── Parent ──` separator
 
 In JSON mode (`--json`), an `ancestors` array is always included regardless of `--context`. The array is ordered root-first and is empty for top-level tasks.
 
+**In the external notes layout**, a task with a note also prints `note file: frame/notes/<PREFIX>/<bucket>.md`, the second file a reader may want to open, and `--json` carries it as `note_file`. It is absent for a task with no note and in the inline layout.
+
 ### `fr ready`
 
 Show tasks that are ready to work on (todo state, no unresolved dependencies).
@@ -936,6 +938,39 @@ fr recovery path
 
 The log's size, retention and location are set by [`[recovery]` in `project.toml`](concepts.md#recovery-1), with `FRAME_RECOVERY_LOG` overriding the configured path for one machine.
 
+### `fr layout notes external|inline`
+
+Change where the project keeps task notes. See [format.md](format.md#external-notes-framenotes) for the bucket format.
+
+```
+fr layout notes external [--width N] [--dry-run] [--json]
+fr layout notes inline [--dry-run] [--json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--width N` | Top-level task numbers per bucket file (default 50). On a project already external, rebuckets every note at the new width |
+
+`external` moves every `note:` field out of the track and archive files into bucket files under `frame/notes/<PREFIX>/`, and writes `[notes]` and `format = 2` to `project.toml`. `inline` puts every note back under its task and removes those keys. The whole project converts at once; frame never converts or rebuckets on its own.
+
+It refuses, writing nothing, while any of these holds, and says which:
+
+- two tasks share an ID;
+- a task with a note has no ID, or an ID outside the grammar (external only — `fr clean` assigns missing IDs);
+- a task has two `note:` fields;
+- a bucket has text before its first section, a file under `frame/notes/` is not a bucket, or two copies of one note differ;
+- a note matches no task (inline only, which would have nowhere to put it);
+- an interrupted operation is pending in `frame/.inflight`;
+- `frame/` has uncommitted changes, ignoring working-copy-local files.
+
+Other `fr check` findings, oversize notes among them, do not block.
+
+The output names the notes moved, the files written, created and removed, the largest bucket, and any bucket past `limits.track_warn_bytes`. Rerun with a smaller `--width` before committing if one is too big. It also lists tasks whose lines were not in canonical form and were rewritten, so converting back will not reproduce them byte for byte; `fr clean --normalize` first gives an exact round trip. Empty `note:` fields are dropped and counted.
+
+**Undo is git.** Commit the result as one commit and revert it to undo. Merge or rebase other branches and worktrees soon after: a branch from before the conversion can bring inline notes back into a track file, which `fr check` reports and `fr check --fix` moves.
+
+**An interruption is finished by the next write command.** The conversion gathers every note from wherever it is, so running it again from any intermediate state gives the same result, and it is recorded in `frame/.inflight` like other multi-file operations. A running TUI sees the change, stops saving, and asks to reload ([tui.md](tui.md#notes-layout-changes)).
+
 ## Version Control
 
 ### `fr git setup`
@@ -951,7 +986,7 @@ Three things, reported individually:
 | Step | What it does |
 |------|--------------|
 | `.gitignore` | ensures the blanket `frame/.*` pattern, and collapses any per-file entries it covers into it |
-| `.gitattributes` | routes `frame/tracks/*.md`, `frame/archive/*.md`, `frame/archive/_tracks/*.md` and `frame/inbox.md` to the merge driver |
+| `.gitattributes` | routes `frame/tracks/*.md`, `frame/archive/*.md`, `frame/archive/_tracks/*.md`, `frame/inbox.md` and the note buckets `frame/notes/*/*.md` to the merge driver |
 | `.git/config` | registers the driver: `merge.frame.driver` |
 
 `fr init` runs this for you inside a repo, so a new project needs nothing extra.

@@ -26,8 +26,19 @@ looking for a `frame/` directory (like git). Inside `frame/`:
 - `project.toml` — config (tracks, ID prefixes, agent settings)
 - `inbox.md` — unsorted capture (no IDs until triaged)
 - `tracks/<id>.md` — ordered backlogs (e.g., `tracks/effects.md`)
+- `archive/` — finished work `fr clean` moved out of the tracks
+- `notes/<PREFIX>/*.md` — in projects using the **external notes layout**,
+  every task's note lives here instead of under the task in the track file.
+  `fr show <id>` names the file (`note file:`).
 
 Initialize with `fr init`.
+
+**Never edit files under `frame/` with Edit, Write, `sed`, or any tool other
+than `fr`.** Every change has a command: `fr note` / `fr note --replace` for
+notes, `fr title`, `fr state`, `fr mv` and the rest for everything else. A
+hand edit can put a note where frame cannot find it, duplicate one, or break a
+bucket so frame refuses to write it. In particular, a bucket file's `## ID`
+headings must never be added, removed, renamed or reordered by hand.
 
 ### Tracks
 
@@ -220,8 +231,9 @@ same text onto the end, and because nothing errors, it compounds silently: a
 project has been found whose largest track file reached 3 MB, 93% of it note
 bodies.
 
-**Read the note before writing one.** `fr show <id>` tells you whether what you
-are about to say is already there. If you are updating a status you wrote
+**Read the note before writing one.** Run `fr show <id>` before every
+`--replace`, and before an append, to see whether what you are about to say is
+already there. If you are updating a status you wrote
 earlier, `--replace` is almost always what you want; append is for adding a new
 finding beside the old ones.
 
@@ -491,6 +503,7 @@ Everything below writes identity state shared across the clone, and is the
 | `fr clean --dry-run` | Preview what clean would do |
 | `fr check` | Read-only validation: deps, refs, duplicate and reissued IDs, unclosed code fences, actor-registry drift, local files leaking into git, ID-frontier health, interrupted operations, unclaimed rescue copies, `#lost` tasks, recovery log |
 | `fr check --fix` | Applies repairs — **do not run unprompted**, see below |
+| `fr layout notes external\|inline` | Move notes into `frame/notes/` buckets or back. A project-wide restructure — **only when the human asks** |
 | `fr delete <ids>...` | **Permanently** delete tasks (`--yes` skips the prompt) |
 | `fr recovery` | View recovery log entries (most recent first; says how many it hid) |
 | `fr recovery --for <id>` | Show only entries naming a task, or a `conflict:` marker's timestamp |
@@ -500,6 +513,10 @@ Everything below writes identity state shared across the clone, and is the
 `fr delete` is permanent and has no undo on the CLI. Prefer `fr state <id>
 parked` for work that is being set aside, or ask the human. Delete only when
 explicitly told to.
+
+**Run `fr check` after a merge or rebase that touched `frame/`**, and report
+what it finds. In particular, a branch from before a project converted to
+external notes can bring notes back into a track file; `fr check` names them.
 
 `fr check` is read-only and safe to run any time. **`fr check --fix` is not** —
 it rewrites task notes, edits `.gitignore`, and (with `--yes`) deletes duplicate
@@ -553,6 +570,9 @@ Run `fr clean` periodically and `fr check` for read-only validation.
 ## Common Mistakes
 
 - **`fr set` does not exist.** The command is `fr state <id> <state>`. There is no `set` subcommand.
+- **Editing a frame file directly.** Including "just fixing a typo" in a track
+  or a `frame/notes/` bucket. Use `fr note --replace` (after `fr show`) and the
+  other commands; they keep tracks and buckets consistent.
 
 ---
 

@@ -625,6 +625,12 @@ A deleted project gets **no exit writes**: no `.state.json`, and no `.rescue/` c
 
 Appears when an external file change conflicts with an in-progress edit. Shows the orphaned text. `Esc` to dismiss.
 
+### Notes Layout Changes
+
+When another process changes where the project keeps notes — `fr layout notes` run in a shell, or `git pull`/`checkout` bringing in a converted `project.toml` — the TUI stops saving at once and shows a dialog naming the old and new layout. Its only action is `Enter` (or `r`) to reload; `Ctrl+Q` quits. Every other key does nothing. There is no way to keep working in the old layout.
+
+Before every save the TUI re-reads the layout with the project lock held, so no write can land in the old layout even if the file watcher has not caught up. Anything the session had not yet saved — a file a save failed for, the text being edited — goes to the recovery log (`fr recovery`), not `.rescue/`, and the dialog names it: a rescued track file copied back over the converted project would undo the conversion. Reload loads the project from disk in the new layout and keeps the view, cursor and expanded state where they still apply. If the layout command was interrupted, the dialog names it and Reload waits until a write command in a shell has finished it.
+
 ## Features
 
 ### Autocomplete
@@ -666,7 +672,9 @@ Inline edit undo (`Ctrl+Z`/`Ctrl+Y` in Edit mode) operates within the current ed
 
 ### File Watching
 
-The TUI watches `frame/` for `.md` and `.toml` changes. Self-writes are detected and ignored. External changes trigger a reload; if an edit is in progress, the reload is queued until the edit completes.
+The TUI watches `frame/` for `.md` and `.toml` changes, note buckets under `frame/notes/` included. Self-writes are detected and ignored. External changes trigger a reload; if an edit is in progress, the reload is queued until the edit completes.
+
+In the external notes layout a change to a bucket re-reads every track the session has nothing unsaved in, so another writer's note edits appear. A track with unsaved work keeps it, and its save merges note by note with the bucket on disk: a note changed only there is kept, one changed only here is written, and one changed in both keeps the disk version and sends the session's to the recovery log, with a status message saying so.
 
 Reload is deferred during both Edit and Move modes, applied when the mode exits. After reload, if `auto_clean` is enabled (default: true), frame automatically assigns missing IDs/dates and archives excess done tasks. This can cause visible changes to the file that weren't made by the user. Each reload inserts an undo sync marker, which clears the redo stack.
 
