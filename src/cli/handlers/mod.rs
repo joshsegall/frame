@@ -1453,6 +1453,16 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
             println!("Errors:");
             for err in &result.errors {
                 match err {
+                    e @ (check::CheckError::NoteMisplaced { .. }
+                    | check::CheckError::InlineNoteInExternalLayout { .. }
+                    | check::CheckError::DuplicateNoteSection { .. }
+                    | check::CheckError::UnbucketableNote { .. }
+                    | check::CheckError::OrphanNote { .. }
+                    | check::CheckError::NoteBucketPreamble { .. }
+                    | check::CheckError::StrayNotesFile { .. }
+                    | check::CheckError::NotesInInlineLayout { .. }) => {
+                        println!("{}", e.notes_message().unwrap_or_default());
+                    }
                     check::CheckError::DuplicateSection {
                         track_id,
                         section,
@@ -1706,15 +1716,26 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
                         live_bytes,
                         file_bytes,
                         limit_bytes,
+                        suggest_external_notes,
                     } => {
                         use crate::model::config::ByteSize;
                         println!(
-                            "  [{}] {} of open work exceeds the {} limit (file is {}) — consider splitting the track or closing work",
+                            "  [{}] {} of open work exceeds the {} limit (file is {}) — {}",
                             track_id,
                             ByteSize(*live_bytes as u64).human(),
                             ByteSize(*limit_bytes as u64).human(),
                             ByteSize(*file_bytes as u64).human(),
+                            if *suggest_external_notes {
+                                "most of it is notes, which `fr layout notes external` moves out"
+                            } else {
+                                "consider splitting the track or closing work"
+                            }
                         );
+                    }
+                    w @ (check::CheckWarning::NoteBucketNotCanonical { .. }
+                    | check::CheckWarning::OversizeBucket { .. }
+                    | check::CheckWarning::OversizeArchive { .. }) => {
+                        println!("{}", w.notes_message().unwrap_or_default());
                     }
                     check::CheckWarning::DuplicatedNoteText {
                         track_id,

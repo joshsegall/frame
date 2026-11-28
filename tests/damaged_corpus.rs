@@ -1503,8 +1503,274 @@ const CASES: &[Case] = &[
         // `archive/` — is exactly what a repair would have to guess.
         repair: Repair::None,
     },
+    // --- external notes ---------------------------------------------------
+    Case {
+        name: "note-misplaced",
+        provenance: "a bucket edited by hand, or `bucket_width` changed in \
+                     project.toml without `fr layout notes`, so a section sits in a \
+                     file its ID does not name",
+        covers: &["note_misplaced"],
+        build: |root| {
+            make_external(root);
+            write_bucket(root, "M/0050.md", "## M-001\n\nmoved by hand\n");
+            Built::Ok
+        },
+        expect: &[error(
+            "note_misplaced",
+            &[
+                ("task_id", Match::Eq("M-001")),
+                ("file", Match::Eq("notes/M/0050.md")),
+                ("expected", Match::Eq("notes/M/0000.md")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "inline-note-in-external-layout",
+        provenance: "an older `fr` binary, which ignores `[notes]`, wrote a note into \
+                     the track file; or a branch from before the conversion merged in",
+        covers: &["inline_note_in_external_layout"],
+        build: |root| {
+            make_external(root);
+            let path = track_path(root);
+            let text = fs::read_to_string(&path).unwrap().replace(
+                "- [ ] `M-001` First task\n  - added: 2026-01-01\n",
+                "- [ ] `M-001` First task\n  - added: 2026-01-01\n  - note: written inline\n",
+            );
+            fs::write(&path, text).unwrap();
+            Built::Ok
+        },
+        expect: &[error(
+            "inline_note_in_external_layout",
+            &[
+                ("task_id", Match::Eq("M-001")),
+                ("file", Match::Eq("tracks/main.md")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "duplicate-note-section",
+        provenance: "a text merge of a bucket without frame's driver, each side having \
+                     appended to the same note",
+        covers: &["duplicate_note_section"],
+        build: |root| {
+            make_external(root);
+            write_bucket(
+                root,
+                "M/0000.md",
+                "## M-001\n\nfirst line\n\n## M-001\n\nfirst line\nsecond line\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "duplicate_note_section",
+            &[
+                ("task_id", Match::Eq("M-001")),
+                ("files", Match::Eq("notes/M/0000.md,notes/M/0000.md")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "duplicate-note-section-diverging",
+        provenance: "as above, with two different edits — which one is current is a \
+                     decision, so nothing is repaired",
+        covers: &[],
+        build: |root| {
+            make_external(root);
+            write_bucket(
+                root,
+                "M/0000.md",
+                "## M-001\n\none version\n\n## M-001\n\nanother\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "duplicate_note_section",
+            &[
+                ("task_id", Match::Eq("M-001")),
+                ("diverges", Match::Eq("true")),
+            ],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "unbucketable-note",
+        provenance: "a task line written by hand with an ID outside the grammar, and \
+                     a note under it, in an external project",
+        covers: &["unbucketable_note"],
+        build: |root| {
+            make_external(root);
+            append_backlog(
+                root,
+                "- [ ] `custom id` Hand-written\n  - added: 2026-01-01\n  - note: has nowhere to go\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "unbucketable_note",
+            &[
+                ("file", Match::Eq("tracks/main.md")),
+                ("task_id", Match::Eq("custom id")),
+            ],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "orphan-note",
+        provenance: "the task was deleted from the track by hand, leaving its note",
+        covers: &["orphan_note"],
+        build: |root| {
+            make_external(root);
+            write_bucket(root, "M/0000.md", "## M-009\n\nnobody holds this\n");
+            Built::Ok
+        },
+        expect: &[error(
+            "orphan_note",
+            &[
+                ("task_id", Match::Eq("M-009")),
+                ("file", Match::Eq("notes/M/0000.md")),
+            ],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "orphan-note-left-by-a-rekey",
+        provenance: "a promote or cross-track move interrupted after the new section \
+                     was written and before the track file was: the bucket holds the \
+                     note under both IDs while the track holds the old one",
+        covers: &[],
+        build: |root| {
+            make_external(root);
+            write_bucket(
+                root,
+                "M/0000.md",
+                "## M-001\n\nsame text\n\n## M-009\n\nsame text\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "orphan_note",
+            &[
+                ("task_id", Match::Eq("M-009")),
+                ("same_text_as", Match::Eq("M-001")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "note-bucket-preamble",
+        provenance: "someone typed a paragraph at the top of a bucket file",
+        covers: &["note_bucket_preamble"],
+        build: |root| {
+            make_external(root);
+            write_raw_bucket(
+                root,
+                "M/0000.md",
+                "<!-- Managed by fr. Change notes with `fr note`. Do not add, remove or rename headings. -->\n\nTODO tidy these\n\n## M-001\n\nnote\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "note_bucket_preamble",
+            &[("file", Match::Eq("notes/M/0000.md"))],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "stray-notes-file",
+        provenance: "a README or scratch file dropped into frame/notes/",
+        covers: &["stray_notes_file"],
+        build: |root| {
+            make_external(root);
+            write_raw_bucket(root, "M/README.md", "what these are\n");
+            Built::Ok
+        },
+        expect: &[error(
+            "stray_notes_file",
+            &[("file", Match::Eq("notes/M/README.md"))],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "notes-in-inline-layout",
+        provenance: "a merge brought buckets in without the converted project.toml, \
+                     or `[notes]` was removed by hand",
+        covers: &["notes_in_inline_layout"],
+        build: |root| {
+            write_bucket(root, "M/0000.md", "## M-001\n\nnote\n");
+            Built::Ok
+        },
+        expect: &[error(
+            "notes_in_inline_layout",
+            &[("files", Match::Eq("1"))],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "note-bucket-not-canonical",
+        provenance: "a bucket reformatted by an editor or written by a script: the \
+                     header line dropped, the spacing changed",
+        covers: &["note_bucket_not_canonical"],
+        build: |root| {
+            make_external(root);
+            write_raw_bucket(root, "M/0000.md", "## M-001\n\nnote\n\n\n");
+            Built::Ok
+        },
+        expect: &[warning(
+            "note_bucket_not_canonical",
+            &[("file", Match::Eq("notes/M/0000.md"))],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "oversize-bucket",
+        provenance: "a range of IDs whose notes grew past the size limit; the fix is a \
+                     smaller width, a decision for the person",
+        covers: &["oversize_bucket"],
+        build: |root| {
+            make_external(root);
+            set_track_warn_bytes(root, 512);
+            write_bucket(
+                root,
+                "M/0000.md",
+                &format!("## M-001\n\n{}\n", "x".repeat(800)),
+            );
+            Built::Ok
+        },
+        expect: &[warning(
+            "oversize_bucket",
+            &[("file", Match::Eq("notes/M/0000.md"))],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "oversize-archive",
+        provenance: "an archive that grew past the size limit, mostly notes in the \
+                     inline layout",
+        covers: &["oversize_archive"],
+        build: |root| {
+            set_track_warn_bytes(root, 512);
+            write_archive(
+                root,
+                &format!(
+                    "# Archive \u{2014} main\n\n- [x] `M-900` Old work\n  - resolved: 2026-01-02\n  - note:\n    {}\n",
+                    "x".repeat(800)
+                ),
+            );
+            Built::Ok
+        },
+        expect: &[warning(
+            "oversize_archive",
+            &[
+                ("file", Match::Eq("archive/main.md")),
+                ("suggest_external_notes", Match::Eq("true")),
+            ],
+        )],
+        repair: Repair::None,
+    },
 ];
-
 // ---------------------------------------------------------------------------
 // The baseline
 // ---------------------------------------------------------------------------
@@ -1562,6 +1828,44 @@ fn baseline(root: &Path) {
     fs::write(frame_dir.join("project.toml"), PROJECT_TOML).unwrap();
     fs::write(frame_dir.join("tracks/main.md"), TRACK_MD).unwrap();
     fs::write(frame_dir.join("inbox.md"), INBOX_MD).unwrap();
+}
+
+/// Declare the external notes layout at width 50, as `fr layout notes external`
+/// leaves a project with no notes.
+fn make_external(root: &Path) {
+    let path = root.join("frame/project.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("format = 2\n{text}\n[notes]\nlayout = \"external\"\nbucket_width = 50\n"),
+    )
+    .unwrap();
+}
+
+/// Write a bucket under `frame/notes/` with the header frame writes, then
+/// `body` — sections in canonical form unless the case says otherwise.
+fn write_bucket(root: &Path, rel: &str, body: &str) {
+    write_raw_bucket(
+        root,
+        rel,
+        &format!("{}\n\n{body}", frame::parse::bucket::BUCKET_HEADER),
+    );
+}
+
+fn write_raw_bucket(root: &Path, rel: &str, text: &str) {
+    let path = root.join("frame/notes").join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn set_track_warn_bytes(root: &Path, bytes: usize) {
+    let path = root.join("frame/project.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{text}\n[limits]\ntrack_warn_bytes = {bytes}\n"),
+    )
+    .unwrap();
 }
 
 fn track_path(root: &Path) -> std::path::PathBuf {

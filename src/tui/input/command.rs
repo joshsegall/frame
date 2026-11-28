@@ -700,6 +700,16 @@ pub(super) fn palette_check_project(app: &mut App) {
         )));
         for err in &result.errors {
             let msg = match err {
+                e @ (check::CheckError::NoteMisplaced { .. }
+                | check::CheckError::InlineNoteInExternalLayout { .. }
+                | check::CheckError::DuplicateNoteSection { .. }
+                | check::CheckError::UnbucketableNote { .. }
+                | check::CheckError::OrphanNote { .. }
+                | check::CheckError::NoteBucketPreamble { .. }
+                | check::CheckError::StrayNotesFile { .. }
+                | check::CheckError::NotesInInlineLayout { .. }) => {
+                    e.notes_message().unwrap_or_default()
+                }
                 check::CheckError::DuplicateSection {
                     track_id,
                     section,
@@ -790,6 +800,11 @@ pub(super) fn palette_check_project(app: &mut App) {
         )));
         for warn in &result.warnings {
             let msg = match warn {
+                w @ (check::CheckWarning::NoteBucketNotCanonical { .. }
+                | check::CheckWarning::OversizeBucket { .. }
+                | check::CheckWarning::OversizeArchive { .. }) => {
+                    w.notes_message().unwrap_or_default()
+                }
                 check::CheckWarning::MissingId { track_id, title } => {
                     format!("  [{}] task missing ID: \"{}\"", track_id, title)
                 }

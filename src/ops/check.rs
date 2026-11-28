@@ -214,6 +214,78 @@ pub enum CheckError {
         note_bytes: usize,
         limit_bytes: usize,
     },
+    /// A note sits in a bucket other than the one its ID belongs in — a bucket
+    /// edited by hand, or a width changed without `fr layout notes`. Frame
+    /// reads notes from the bucket the ID names, so this note is invisible to
+    /// every command until it is moved.
+    #[serde(rename = "note_misplaced")]
+    NoteMisplaced {
+        task_id: String,
+        /// The bucket holding it, relative to `frame/`.
+        file: String,
+        /// The bucket it belongs in.
+        expected: String,
+    },
+    /// A track or archive file holds a `note:` field while the project keeps
+    /// notes in buckets. Written by a binary from before the external layout,
+    /// or merged in from a branch that predates the conversion.
+    #[serde(rename = "inline_note_in_external_layout")]
+    InlineNoteInExternalLayout {
+        task_id: String,
+        /// The track or archive file, relative to `frame/`.
+        file: String,
+        /// The bucket also holds a note for it, and neither copy contains the
+        /// other — `--fix` cannot choose, and leaves both.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        diverges: bool,
+    },
+    /// Two sections name the same task, in one bucket or two.
+    #[serde(rename = "duplicate_note_section")]
+    DuplicateNoteSection {
+        task_id: String,
+        /// Every bucket holding a section for it, one entry per section.
+        files: Vec<String>,
+        /// Neither copy contains the other — `--fix` cannot choose, and leaves
+        /// both.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        diverges: bool,
+    },
+    /// In the external layout, a note on a task that has no ID or an ID outside
+    /// the grammar, which has no bucket to live in. Only a hand edit produces
+    /// one: frame gives every task it creates an ID.
+    #[serde(rename = "unbucketable_note")]
+    UnbucketableNote {
+        file: String,
+        task_id: Option<String>,
+        title: String,
+    },
+    /// A bucket section whose ID no live or archived task holds — the task
+    /// was deleted by hand, or a re-key was interrupted between the bucket
+    /// write and the track write.
+    #[serde(rename = "orphan_note")]
+    OrphanNote {
+        task_id: String,
+        file: String,
+        /// Another task whose note has exactly this text: the leftover of an
+        /// interrupted re-key, which `--fix` removes. `None` when the text is
+        /// nowhere else and a person has to decide.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        same_text_as: Option<String>,
+    },
+    /// Text in a bucket before its first section, other than the header line.
+    /// Frame cannot place it, so it refuses to write that bucket until a person
+    /// moves or removes it.
+    #[serde(rename = "note_bucket_preamble")]
+    NoteBucketPreamble { file: String },
+    /// A file under `frame/notes/` whose name or folder does not fit the
+    /// bucket rule at the project's width.
+    #[serde(rename = "stray_notes_file")]
+    StrayNotesFile { file: String },
+    /// `frame/notes/` holds files while the project keeps notes inline — the
+    /// settings were changed by hand, or a merge brought buckets in without
+    /// the converted `project.toml`.
+    #[serde(rename = "notes_in_inline_layout")]
+    NotesInInlineLayout { files: usize },
 }
 
 /// A validation warning (non-critical issue).
@@ -354,6 +426,10 @@ pub enum CheckWarning {
         /// The whole file, live and done together. Context only.
         file_bytes: usize,
         limit_bytes: usize,
+        /// The project keeps notes inline and the file is mostly notes, so
+        /// `fr layout notes external` would shrink it.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        suggest_external_notes: bool,
     },
     /// A task note already holds the same run of lines twice — the residue of
     /// appends that were meant to be replacements, before the write guard
@@ -654,6 +730,32 @@ pub enum CheckWarning {
         /// is, so the message can say which.
         state: Option<String>,
     },
+    /// A bucket that parses but is not what frame writes for the notes it
+    /// holds: hand-formatted, or written by something other than `fr`.
+    /// `--fix` rewrites it in canonical form; no note text changes.
+    #[serde(rename = "note_bucket_not_canonical")]
+    NoteBucketNotCanonical { file: String },
+    /// A bucket past `limits.track_warn_bytes`. Buckets are bounded by ID
+    /// range, not bytes, so the fix is a smaller width:
+    /// `fr layout notes external --width N`.
+    #[serde(rename = "oversize_bucket")]
+    OversizeBucket {
+        file: String,
+        bytes: usize,
+        limit_bytes: usize,
+    },
+    /// An archive file past `limits.track_warn_bytes`. In the inline layout
+    /// most of an archive is usually notes, and `fr layout notes external`
+    /// moves them out.
+    #[serde(rename = "oversize_archive")]
+    OversizeArchive {
+        file: String,
+        bytes: usize,
+        limit_bytes: usize,
+        /// The project keeps notes inline, so converting would shrink it.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        suggest_external_notes: bool,
+    },
 }
 
 /// Informational messages (not errors or warnings).
@@ -792,8 +894,24 @@ fn check_track_sizes(project: &Project, result: &mut CheckResult) {
         return;
     };
     let limit_bytes = limit.bytes() as usize;
+    let notes = project.config.notes.effective();
     for (track_id, track) in &project.tracks {
-        let live_bytes = track.live_bytes();
+        // In the external layout notes are attached in memory but are not in
+        // the file, and the file is what the limit is about.
+        let stripped;
+        let measured = if notes.is_external() {
+            let mut copy = track.clone();
+            for node in copy.nodes.iter_mut() {
+                if let TrackNode::Section { tasks, .. } = node {
+                    *tasks = crate::io::notes::strip(tasks, &Default::default());
+                }
+            }
+            stripped = copy;
+            &stripped
+        } else {
+            track
+        };
+        let live_bytes = measured.live_bytes();
         if live_bytes <= limit_bytes {
             continue;
         }
@@ -814,27 +932,362 @@ fn check_track_sizes(project: &Project, result: &mut CheckResult) {
             live_bytes,
             file_bytes,
             limit_bytes,
+            suggest_external_notes: !notes.is_external() && mostly_notes(track),
+        });
+    }
+
+    let Ok(entries) = std::fs::read_dir(project.frame_dir.join("archive")) else {
+        return;
+    };
+    let mut archives: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    archives.sort();
+    for path in archives {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let bytes = meta.len() as usize;
+        if bytes <= limit_bytes {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        result.warnings.push(CheckWarning::OversizeArchive {
+            file: format!("archive/{name}"),
+            bytes,
+            limit_bytes,
+            suggest_external_notes: !notes.is_external(),
         });
     }
 }
 
-/// The two things `[limits]` has to say about a note already on disk: that it
-/// holds the same run of lines twice, and that it has outgrown
-/// `note_soft_max_bytes`.
-///
-/// A pass of its own rather than more arguments threaded into `check_task`, for
-/// the same reason `check_track_sizes` is one: both are driven by `[limits]`
-/// rather than by anything about the task, and `check_task` already carries
-/// seven arguments under an `allow`. One pass rather than two because they ask
-/// their questions of the same note in the same walk, and a second traversal
-/// would be two places to remember that this is live tracks only.
-///
-/// Live tracks only, matching every other per-task check here. An archived note
-/// is not something anyone is going to edit, and the remedy for either finding —
-/// rewrite the note — does not apply to a file `fr clean` owns.
-///
-/// Either threshold may be off independently; with both off the walk is skipped
-/// entirely.
+impl CheckError {
+    /// The human message for a notes finding, shared by `fr check` and the
+    /// TUI. `None` for every other finding, which each surface renders itself.
+    pub fn notes_message(&self) -> Option<String> {
+        Some(match self {
+            CheckError::NoteMisplaced {
+                task_id,
+                file,
+                expected,
+            } => format!(
+                "  {task_id}: note is in frame/{file} but belongs in frame/{expected}, so frame \
+                 cannot see it — `fr check --fix` moves it"
+            ),
+            CheckError::InlineNoteInExternalLayout {
+                task_id,
+                file,
+                diverges,
+            } => format!(
+                "  {task_id}: note is inline in frame/{file}, but this project keeps notes in \
+                 frame/notes/ — {}",
+                if *diverges {
+                    "its bucket holds a different note for it; keep one by hand"
+                } else {
+                    "`fr check --fix` moves it"
+                }
+            ),
+            CheckError::DuplicateNoteSection {
+                task_id,
+                files,
+                diverges,
+            } => format!(
+                "  {task_id}: {} sections hold a note for it ({}) — {}",
+                files.len(),
+                files
+                    .iter()
+                    .map(|f| format!("frame/{f}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if *diverges {
+                    "they differ; keep one by hand"
+                } else {
+                    "`fr check --fix` keeps the longer"
+                }
+            ),
+            CheckError::UnbucketableNote {
+                file,
+                task_id,
+                title,
+            } => match task_id {
+                None => format!(
+                    "  \"{title}\" in frame/{file} has a note but no ID, so it has no bucket — \
+                     `fr clean` assigns one"
+                ),
+                Some(id) => format!(
+                    "  {id} in frame/{file} has a note, but its ID does not fit PREFIX-123, so it \
+                     has no bucket — give it a conforming ID by hand"
+                ),
+            },
+            CheckError::OrphanNote {
+                task_id,
+                file,
+                same_text_as,
+            } => match same_text_as {
+                Some(other) => format!(
+                    "  {task_id}: note in frame/{file} matches no task, and {other} holds the \
+                     same text — left by an interrupted re-key; `fr check --fix` removes it"
+                ),
+                None => format!(
+                    "  {task_id}: note in frame/{file} matches no live or archived task — \
+                     restore the task, or delete the section by hand (git has the history)"
+                ),
+            },
+            CheckError::NoteBucketPreamble { file } => format!(
+                "  frame/{file} has text before its first section, and frame will not write to \
+                 it until that text is moved into a note or removed"
+            ),
+            CheckError::StrayNotesFile { file } => format!(
+                "  frame/{file} is not a note bucket at this project's width — move it out of \
+                 frame/notes/"
+            ),
+            CheckError::NotesInInlineLayout { files } => format!(
+                "  frame/notes/ holds {files} file(s), but this project keeps notes inline — run \
+                 `fr layout notes external` or `fr layout notes inline` to settle them"
+            ),
+            _ => return None,
+        })
+    }
+}
+
+impl CheckWarning {
+    /// As [`CheckError::notes_message`].
+    pub fn notes_message(&self) -> Option<String> {
+        use crate::model::config::ByteSize;
+        Some(match self {
+            CheckWarning::NoteBucketNotCanonical { file } => format!(
+                "  frame/{file} is not in the form frame writes — `fr check --fix` rewrites it \
+                 without changing any note"
+            ),
+            CheckWarning::OversizeBucket {
+                file,
+                bytes,
+                limit_bytes,
+            } => format!(
+                "  frame/{file} is {}, past the {} limit — a smaller width splits it: `fr layout \
+                 notes external --width N`",
+                ByteSize(*bytes as u64).human(),
+                ByteSize(*limit_bytes as u64).human()
+            ),
+            CheckWarning::OversizeArchive {
+                file,
+                bytes,
+                limit_bytes,
+                suggest_external_notes,
+            } => format!(
+                "  frame/{file} is {}, past the {} limit{}",
+                ByteSize(*bytes as u64).human(),
+                ByteSize(*limit_bytes as u64).human(),
+                if *suggest_external_notes {
+                    " — `fr layout notes external` moves its notes out"
+                } else {
+                    ""
+                }
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// Every structural finding about notes, read off disk rather than the model:
+/// the model holds notes wherever they were attached from, and these findings
+/// are about where they actually are.
+fn check_notes(project: &Project, result: &mut CheckResult) {
+    use crate::model::config::NotesSettings;
+    use crate::model::notes::{BucketKey, NOTES_DIR};
+    use crate::parse::bucket::{is_empty_note, parse_bucket, serialize_bucket};
+    use std::collections::BTreeMap;
+
+    let frame_dir = &project.frame_dir;
+    let bucket_files = crate::io::notes::bucket_files(frame_dir);
+    let NotesSettings::External { width } = project.config.notes.effective() else {
+        if !bucket_files.is_empty() {
+            result.errors.push(CheckError::NotesInInlineLayout {
+                files: bucket_files.len(),
+            });
+        }
+        return;
+    };
+    let size_limit = project
+        .config
+        .limits
+        .track_warn_bytes
+        .map(|l| l.bytes() as usize);
+
+    // Every task on disk, and every inline note.
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut inline: BTreeMap<String, String> = BTreeMap::new();
+    let mut inline_at: Vec<(String, String)> = Vec::new();
+    for (rel, shape) in crate::io::notes::task_files(frame_dir) {
+        let Some(tasks) = crate::io::notes::read_tasks(frame_dir, &rel, shape) else {
+            continue;
+        };
+        let mut all = Vec::new();
+        crate::io::notes::walk(&tasks, &mut all);
+        for task in all {
+            if let Some(id) = &task.id {
+                ids.insert(id.to_string());
+            }
+            let Some(note) = task.metadata.iter().find_map(|m| match m {
+                Metadata::Note(n) => Some(n),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if is_empty_note(note) {
+                continue;
+            }
+            match &task.id {
+                Some(id) if id.is_structured() => {
+                    inline.insert(id.to_string(), note.clone());
+                    inline_at.push((id.to_string(), rel.clone()));
+                }
+                _ => result.errors.push(CheckError::UnbucketableNote {
+                    file: rel.clone(),
+                    task_id: task.id.as_ref().map(|i| i.to_string()),
+                    title: task.title.clone(),
+                }),
+            }
+        }
+    }
+
+    // Every section, by ID.
+    let mut sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (prefix, name) in bucket_files {
+        let rel = if prefix.is_empty() {
+            format!("{NOTES_DIR}/{name}")
+        } else {
+            format!("{NOTES_DIR}/{prefix}/{name}")
+        };
+        if prefix.is_empty() || BucketKey::from_file(&prefix, &name, width).is_none() {
+            result.errors.push(CheckError::StrayNotesFile { file: rel });
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(frame_dir.join(&rel)) else {
+            continue;
+        };
+        let bucket = parse_bucket(&text);
+        if !bucket.preamble.is_empty() {
+            result
+                .errors
+                .push(CheckError::NoteBucketPreamble { file: rel.clone() });
+        }
+        let mut seen_here = HashSet::new();
+        let mut has_duplicate = false;
+        for sec in &bucket.sections {
+            if !seen_here.insert(sec.id.clone()) {
+                has_duplicate = true;
+            }
+            sections
+                .entry(sec.id.clone())
+                .or_default()
+                .push((rel.clone(), sec.body.clone()));
+            let id = crate::model::task_id::TaskId::parse(&sec.id);
+            if let Some(key) = BucketKey::for_id(&id, width)
+                && key.rel_path() != rel
+            {
+                result.errors.push(CheckError::NoteMisplaced {
+                    task_id: sec.id.clone(),
+                    file: rel.clone(),
+                    expected: key.rel_path(),
+                });
+            }
+        }
+        // Canonical form is only meaningful for a bucket frame could write:
+        // one with stray text or two sections for an ID is reported as that.
+        if bucket.preamble.is_empty() && !has_duplicate {
+            let pairs: Vec<(String, String)> = bucket
+                .sections
+                .iter()
+                .map(|s| (s.id.clone(), s.body.clone()))
+                .collect();
+            if serialize_bucket(&pairs, bucket.eol).as_deref() != Some(text.as_str()) {
+                result
+                    .warnings
+                    .push(CheckWarning::NoteBucketNotCanonical { file: rel.clone() });
+            }
+        }
+        if let Some(limit) = size_limit
+            && text.len() > limit
+        {
+            result.warnings.push(CheckWarning::OversizeBucket {
+                file: rel.clone(),
+                bytes: text.len(),
+                limit_bytes: limit,
+            });
+        }
+    }
+
+    // Whether a set of copies settles by the duplicate rule.
+    let settles = |texts: &[&String]| {
+        let mut value: Option<String> = None;
+        for t in texts {
+            value = match &value {
+                None => Some((*t).clone()),
+                Some(v) => match crate::ops::layout::merge_duplicate(v, t) {
+                    Some(m) => Some(m),
+                    None => return false,
+                },
+            };
+        }
+        true
+    };
+    for (id, file) in &inline_at {
+        let mut texts: Vec<&String> = sections
+            .get(id)
+            .map(|v| v.iter().map(|(_, b)| b).collect())
+            .unwrap_or_default();
+        texts.extend(inline.get(id));
+        result.errors.push(CheckError::InlineNoteInExternalLayout {
+            task_id: id.clone(),
+            file: file.clone(),
+            diverges: !settles(&texts),
+        });
+    }
+    for (id, found) in &sections {
+        if found.len() > 1 {
+            let texts: Vec<&String> = found.iter().map(|(_, b)| b).collect();
+            result.errors.push(CheckError::DuplicateNoteSection {
+                task_id: id.clone(),
+                files: found.iter().map(|(f, _)| f.clone()).collect(),
+                diverges: !settles(&texts),
+            });
+        }
+        if !ids.contains(id) {
+            let body = &found[0].1;
+            let same_text_as = sections
+                .iter()
+                .filter(|(other, _)| *other != id && ids.contains(*other))
+                .find(|(_, v)| v.iter().any(|(_, b)| b == body))
+                .map(|(other, _)| other.clone())
+                .or_else(|| {
+                    inline
+                        .iter()
+                        .find(|(other, b)| *other != id && *b == body)
+                        .map(|(other, _)| other.clone())
+                });
+            result.errors.push(CheckError::OrphanNote {
+                task_id: id.clone(),
+                file: found[0].0.clone(),
+                same_text_as,
+            });
+        }
+    }
+}
+
+/// Whether notes are more than half of a track's live bytes.
+fn mostly_notes(track: &crate::model::track::Track) -> bool {
+    let mut copy = track.clone();
+    for node in copy.nodes.iter_mut() {
+        if let TrackNode::Section { tasks, .. } = node {
+            *tasks = crate::io::notes::strip(tasks, &Default::default());
+        }
+    }
+    copy.live_bytes() * 2 < track.live_bytes()
+}
+
 fn check_note_limits(project: &Project, result: &mut CheckResult) {
     let repeat = project
         .config
@@ -971,6 +1424,9 @@ pub fn check_project(project: &Project) -> CheckResult {
 
     // Tracks carrying more open work than one track should.
     check_track_sizes(project, &mut result);
+
+    // Note buckets, and notes that are not where the layout says.
+    check_notes(project, &mut result);
 
     // Notes that already hold the same text twice — what the write guard now
     // refuses, found where it has already happened.

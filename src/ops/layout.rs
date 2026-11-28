@@ -588,3 +588,247 @@ fn remove_empty_dirs(dir: &Path) {
         let _ = std::fs::remove_dir(dir);
     }
 }
+
+/// What [`settle`] did.
+#[derive(Debug, Default)]
+pub struct SettleReport {
+    /// Buckets written or created, relative to `frame/`.
+    pub buckets_written: Vec<String>,
+    /// Buckets deleted because nothing was left in them.
+    pub buckets_removed: Vec<String>,
+    /// Track and archive files rewritten without inline notes.
+    pub files_written: Vec<String>,
+    /// IDs whose notes could not be settled — copies that diverge — and were
+    /// left exactly as they were.
+    pub diverged: Vec<String>,
+}
+
+/// `fr check --fix` for notes in the external layout: put every note that can
+/// be settled where the bucket rule says, in canonical form, once.
+///
+/// For each ID, every copy — an inline `note:` field, and every section in any
+/// bucket — is merged by the duplicate rule. A settled note is written to its
+/// bucket and removed from everywhere else; copies that diverge are left
+/// exactly where they are, for a person. A section whose ID no task holds is
+/// dropped only when another task's note has exactly its text (an interrupted
+/// re-key); any other such note is kept, in its proper bucket.
+///
+/// Never discards text: anything replaced or dropped goes to the recovery log
+/// first. Buckets with text before their first section, and files that are not
+/// buckets, are not touched. Idempotent: a second run finds nothing to do.
+pub fn settle(frame_dir: &Path, width: u32) -> Result<SettleReport, String> {
+    let mut report = SettleReport::default();
+
+    // Task files and their inline notes.
+    let mut files: Vec<(String, Parsed, String)> = Vec::new();
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, shape) in task_files(frame_dir) {
+        let Ok(text) = std::fs::read_to_string(frame_dir.join(&rel)) else {
+            continue;
+        };
+        let parsed = match shape {
+            FileShape::Track => Parsed::Track(crate::parse::parse_track(&text)),
+            FileShape::Archive => Parsed::Archive(crate::parse::parse_archive(&text)),
+        };
+        for task in parsed.tasks() {
+            let Some(id) = &task.id else { continue };
+            ids.insert(id.to_string());
+            if !id.is_structured() {
+                continue;
+            }
+            if let Ok(Some(note)) = inline_note(task)
+                && !is_empty_note(note)
+            {
+                copies
+                    .entry(id.to_string())
+                    .or_default()
+                    .push(normalize_note(note));
+            }
+        }
+        files.push((rel, parsed, text));
+    }
+
+    // Every section of every bucket frame can write.
+    let mut buckets: BTreeMap<String, (LineEnding, Vec<(String, String)>)> = BTreeMap::new();
+    for (prefix, name) in crate::io::notes::bucket_files(frame_dir) {
+        if prefix.is_empty() || BucketKey::from_file(&prefix, &name, width).is_none() {
+            continue;
+        }
+        let rel = format!("{NOTES_DIR}/{prefix}/{name}");
+        let Ok(text) = std::fs::read_to_string(frame_dir.join(&rel)) else {
+            continue;
+        };
+        let bucket = parse_bucket(&text);
+        if !bucket.preamble.is_empty() {
+            continue;
+        }
+        for s in &bucket.sections {
+            if !is_empty_note(&s.body) {
+                copies.entry(s.id.clone()).or_default().push(s.body.clone());
+            }
+        }
+        buckets.insert(
+            rel,
+            (
+                bucket.eol,
+                bucket
+                    .sections
+                    .iter()
+                    .map(|s| (s.id.clone(), s.body.clone()))
+                    .collect(),
+            ),
+        );
+    }
+
+    // Settle each ID.
+    let mut settled: BTreeMap<String, String> = BTreeMap::new();
+    let mut dropped: Vec<(String, String, String)> = Vec::new();
+    for (id, texts) in &copies {
+        let mut value: Option<String> = None;
+        let mut ok = true;
+        for t in texts {
+            let next = match &value {
+                None => Some(t.clone()),
+                Some(v) => merge_duplicate(v, t),
+            };
+            match next {
+                Some(m) => value = Some(m),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            report.diverged.push(id.clone());
+            continue;
+        }
+        let value = value.unwrap_or_default();
+        for t in texts {
+            if *t != value {
+                dropped.push((
+                    id.clone(),
+                    t.clone(),
+                    format!("shorter copy of {id}'s note"),
+                ));
+            }
+        }
+        settled.insert(id.clone(), value);
+    }
+    // An orphan that repeats a live note is the leftover of an interrupted
+    // re-key.
+    let orphans: Vec<String> = settled
+        .keys()
+        .filter(|id| !ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in orphans {
+        let text = settled[&id].clone();
+        if let Some(other) = settled
+            .iter()
+            .find(|(o, v)| ids.contains(*o) && **v == text)
+            .map(|(o, _)| o.clone())
+        {
+            settled.remove(&id);
+            dropped.push((
+                id.clone(),
+                text,
+                format!("note for {id}, which no task holds, repeats {other}'s"),
+            ));
+        }
+    }
+
+    // The buckets as they should be: settled notes where the rule puts them,
+    // anything unsettled left in the bucket it was found in.
+    let eol = project_eol(&files);
+    let mut wanted: BTreeMap<String, (LineEnding, Vec<(String, String)>)> = BTreeMap::new();
+    for (rel, (e, sections)) in &buckets {
+        let keep: Vec<(String, String)> = sections
+            .iter()
+            .filter(|(id, _)| report.diverged.contains(id))
+            .cloned()
+            .collect();
+        wanted.insert(rel.clone(), (*e, keep));
+    }
+    for (id, value) in &settled {
+        let Some(key) = BucketKey::for_id(&crate::model::task_id::TaskId::parse(id), width) else {
+            continue;
+        };
+        wanted
+            .entry(key.rel_path())
+            .or_insert_with(|| (eol, Vec::new()))
+            .1
+            .push((id.clone(), value.clone()));
+    }
+
+    for (id, text, why) in &dropped {
+        crate::io::recovery::log_recovery(
+            frame_dir,
+            crate::io::recovery::RecoveryEntry {
+                timestamp: chrono::Utc::now(),
+                category: crate::io::recovery::RecoveryCategory::Delete,
+                description: format!("fr check --fix: {why}"),
+                fields: vec![("Task".to_string(), id.clone())],
+                body: text.clone(),
+            },
+        );
+    }
+
+    let write = |path: &Path, text: &str| -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            crate::io::dryrun::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        crate::io::recovery::atomic_write(path, text.as_bytes())
+            .map_err(|e| format!("could not write {}: {e}", path.display()))
+    };
+
+    // 1. Buckets that gain or keep content.
+    let mut emptied = Vec::new();
+    for (rel, (e, sections)) in &wanted {
+        let path = frame_dir.join(rel);
+        match serialize_bucket(sections, *e) {
+            Some(text) => {
+                if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+                    write(&path, &text)?;
+                    report.buckets_written.push(rel.clone());
+                }
+            }
+            None => emptied.push(rel.clone()),
+        }
+    }
+
+    // 2. Inline notes that are now in a bucket.
+    for (rel, parsed, original) in files.iter_mut() {
+        parsed.for_each_task_mut(&mut |task| {
+            let Some(id) = &task.id else { return };
+            if !settled.contains_key(id.as_str()) {
+                return;
+            }
+            let before = task.metadata.len();
+            task.metadata.retain(|m| !matches!(m, Metadata::Note(_)));
+            if task.metadata.len() != before {
+                task.dirty = true;
+            }
+        });
+        let text = parsed.serialize();
+        if text != *original {
+            write(&frame_dir.join(rel.as_str()), &text)?;
+            report.files_written.push(rel.clone());
+        }
+    }
+
+    // 3. Buckets left with nothing.
+    for rel in emptied {
+        let path = frame_dir.join(&rel);
+        if path.exists() {
+            crate::io::fault::maybe_fail(&path).map_err(|e| e.to_string())?;
+            crate::io::dryrun::remove_file(&path).map_err(|e| e.to_string())?;
+            report.buckets_removed.push(rel);
+        }
+    }
+    if !crate::io::dryrun::is_active() {
+        remove_empty_dirs(&frame_dir.join(NOTES_DIR));
+    }
+    Ok(report)
+}

@@ -63,7 +63,7 @@ use std::path::Path;
 use crate::model::project::Project;
 use crate::model::task::{Metadata, Task};
 use crate::model::track::TrackNode;
-use crate::ops::check::{CheckResult, CheckWarning};
+use crate::ops::check::{CheckError, CheckResult, CheckWarning};
 
 /// A single repair: what would change, and enough information to apply it.
 ///
@@ -154,6 +154,17 @@ pub enum Repair {
     /// forever with no way to acknowledge it.
     #[serde(rename = "clear_inflight_marker")]
     ClearInflightMarker { operation: String, command: String },
+    /// Rewrite a note bucket in canonical form. No note's text changes.
+    #[serde(rename = "rewrite_note_bucket")]
+    RewriteNoteBucket { file: String },
+    /// Put notes where the bucket rule says, once each: move a misplaced
+    /// section, move an inline note into its bucket, keep the longer of two
+    /// copies when one contains the other, and drop a section no task holds
+    /// when another task's note has exactly its text. **Destructive** — a
+    /// shorter copy or a leftover section stops existing; each goes to the
+    /// recovery log first.
+    #[serde(rename = "settle_notes")]
+    SettleNotes { task_ids: Vec<String> },
 }
 
 /// A section's name as it appears in the file, for messages.
@@ -180,7 +191,9 @@ impl Repair {
         match self {
             Repair::CloseNoteFence { .. }
             | Repair::CloseInboxFence { .. }
-            | Repair::MoveTaskToSection { .. } => false,
+            | Repair::MoveTaskToSection { .. }
+            | Repair::RewriteNoteBucket { .. } => false,
+            Repair::SettleNotes { .. } => true,
             Repair::DedupeArchivedTask { .. }
             | Repair::RemoveFrontierBackup { .. }
             | Repair::ClearInflightMarker { .. }
@@ -265,6 +278,16 @@ impl Repair {
                     "clear the in-flight marker for `{command}` (recovery could not complete it)"
                 )
             }
+            Repair::RewriteNoteBucket { file } => {
+                format!("frame/{file}: rewrite in the form frame writes (no note changes)")
+            }
+            Repair::SettleNotes { task_ids } => {
+                format!(
+                    "{}: put each note in its bucket, once (shorter or leftover copies go to the \
+                     recovery log)",
+                    task_ids.join(", ")
+                )
+            }
         }
     }
 }
@@ -307,6 +330,8 @@ pub struct SkippedRepair {
 /// enumerated with reasons in this module's header.
 pub fn plan(check: &CheckResult) -> Vec<Repair> {
     let mut plan = Vec::new();
+    let mut settle_ids: Vec<String> = Vec::new();
+    let mut notes_rewrites: Vec<String> = Vec::new();
     for warning in &check.warnings {
         match warning {
             CheckWarning::UnclosedNoteFence {
@@ -382,7 +407,50 @@ pub fn plan(check: &CheckResult) -> Vec<Repair> {
                 operation: operation.clone(),
                 command: command.clone(),
             }),
+            CheckWarning::NoteBucketNotCanonical { file } => {
+                notes_rewrites.push(file.clone());
+            }
             _ => {}
+        }
+    }
+    for error in &check.errors {
+        match error {
+            CheckError::NoteMisplaced { task_id, .. }
+            | CheckError::InlineNoteInExternalLayout {
+                task_id,
+                diverges: false,
+                ..
+            } => {
+                settle_ids.push(task_id.clone());
+            }
+            CheckError::OrphanNote {
+                task_id,
+                same_text_as: Some(_),
+                ..
+            } => settle_ids.push(task_id.clone()),
+            // Settled only when one copy contains the other; a pair that
+            // diverges is a decision, and stays reported.
+            CheckError::DuplicateNoteSection {
+                task_id,
+                diverges: false,
+                ..
+            } => {
+                settle_ids.push(task_id.clone());
+            }
+            _ => {}
+        }
+    }
+    // Notes last: they write the files directly, so every in-memory repair
+    // above is saved afterwards over a project whose buckets are already right.
+    settle_ids.sort();
+    settle_ids.dedup();
+    if !settle_ids.is_empty() {
+        plan.push(Repair::SettleNotes {
+            task_ids: settle_ids,
+        });
+    } else {
+        for file in notes_rewrites {
+            plan.push(Repair::RewriteNoteBucket { file });
         }
     }
     plan
@@ -533,6 +601,38 @@ pub fn apply(project: &mut Project, plan: &[Repair]) -> FixResult {
                     Err(e) => result.skipped.push(SkippedRepair {
                         repair: repair.clone(),
                         reason: e.to_string(),
+                    }),
+                }
+            }
+            Repair::RewriteNoteBucket { .. } | Repair::SettleNotes { .. } => {
+                let crate::model::config::NotesSettings::External { width } =
+                    project.config.notes.effective()
+                else {
+                    result.skipped.push(SkippedRepair {
+                        repair: repair.clone(),
+                        reason: "the project keeps notes inline".to_string(),
+                    });
+                    continue;
+                };
+                match crate::ops::layout::settle(&project.frame_dir, width) {
+                    Ok(report) => {
+                        if let Repair::SettleNotes { task_ids } = repair
+                            && let Some(id) = task_ids.iter().find(|i| report.diverged.contains(i))
+                        {
+                            result.skipped.push(SkippedRepair {
+                                repair: repair.clone(),
+                                reason: format!(
+                                    "{id}'s copies differ, and neither contains the other; keep one \
+                                     by hand"
+                                ),
+                            });
+                        } else {
+                            result.applied.push(repair.clone());
+                        }
+                    }
+                    Err(reason) => result.skipped.push(SkippedRepair {
+                        repair: repair.clone(),
+                        reason,
                     }),
                 }
             }
