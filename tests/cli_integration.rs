@@ -10828,3 +10828,29 @@ fn layout_joins_a_task_with_two_notes() {
         Some("first\n\nsecond")
     );
 }
+
+/// Two `note:` fields on one task fail `fr check` in either layout, and
+/// `--fix` joins them with nothing lost.
+#[test]
+fn check_errors_on_multiple_note_fields_and_fix_joins_them() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    create_test_project(tmp.path());
+    write_track(
+        tmp.path(),
+        "side",
+        "# Side Track\n\n## Backlog\n\n- [ ] `S-001` one\n  - added: 2025-05-01\n  - note: ours\n  - note: theirs\n\n## Done\n",
+    );
+    let (out, _e, ok) = run_fr(tmp.path(), &["check"]);
+    assert!(!ok, "check must fail: {out}");
+    assert!(
+        out.contains("S-001") && out.contains("2 note: fields"),
+        "{out}"
+    );
+    run_fr(tmp.path(), &["check", "--fix"]);
+    assert_eq!(
+        note_of(tmp.path(), "S-001").as_deref(),
+        Some("ours\n\ntheirs")
+    );
+    let (out, _e, _ok) = run_fr(tmp.path(), &["check", "--json"]);
+    assert!(!out.contains("multiple_note_fields"), "{out}");
+}

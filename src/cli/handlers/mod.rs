@@ -1460,7 +1460,8 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
                     | check::CheckError::OrphanNote { .. }
                     | check::CheckError::NoteBucketPreamble { .. }
                     | check::CheckError::StrayNotesFile { .. }
-                    | check::CheckError::NotesInInlineLayout { .. }) => {
+                    | check::CheckError::NotesInInlineLayout { .. }
+                    | check::CheckError::MultipleNoteFields { .. }) => {
                         println!("{}", e.notes_message().unwrap_or_default());
                     }
                     check::CheckError::DuplicateSection {

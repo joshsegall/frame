@@ -286,6 +286,19 @@ pub enum CheckError {
     /// the converted `project.toml`.
     #[serde(rename = "notes_in_inline_layout")]
     NotesInInlineLayout { files: usize },
+    /// A task with two or more `note:` fields — a hand edit, or a merge that
+    /// kept both sides' note lines. Every reader takes the first, so the rest
+    /// are invisible to `fr show`, the TUI and `fr note`, and a note replace
+    /// leaves them behind. `--fix` joins them, a blank line between, the way
+    /// `fr note` appends; no text is lost.
+    #[serde(rename = "multiple_note_fields")]
+    MultipleNoteFields {
+        /// The track or archive file, relative to `frame/`.
+        file: String,
+        task_id: Option<String>,
+        title: String,
+        count: usize,
+    },
 }
 
 /// A validation warning (non-critical issue).
@@ -1043,6 +1056,16 @@ impl CheckError {
                 "  frame/{file} is not a note bucket at this project's width — move it out of \
                  frame/notes/"
             ),
+            CheckError::MultipleNoteFields {
+                file,
+                task_id,
+                title,
+                count,
+            } => format!(
+                "  {} in frame/{file} has {count} note: fields; frame reads only the first — \
+                 `fr check --fix` joins them into one",
+                task_id.clone().unwrap_or_else(|| format!("\"{title}\""))
+            ),
             CheckError::NotesInInlineLayout { files } => format!(
                 "  frame/notes/ holds {files} file(s), but this project keeps notes inline — run \
                  `fr layout notes external` or `fr layout notes inline` to settle them"
@@ -1088,6 +1111,34 @@ impl CheckWarning {
             ),
             _ => return None,
         })
+    }
+}
+
+/// Tasks with more than one `note:` field, in every track and archive file,
+/// whatever the layout. Read off disk: the model keeps both entries, but this
+/// is about what the file says.
+fn check_multiple_note_fields(frame_dir: &Path, result: &mut CheckResult) {
+    for (rel, shape) in crate::io::notes::task_files(frame_dir) {
+        let Some(tasks) = crate::io::notes::read_tasks(frame_dir, &rel, shape) else {
+            continue;
+        };
+        let mut all = Vec::new();
+        crate::io::notes::walk(&tasks, &mut all);
+        for task in all {
+            let count = task
+                .metadata
+                .iter()
+                .filter(|m| matches!(m, Metadata::Note(_)))
+                .count();
+            if count > 1 {
+                result.errors.push(CheckError::MultipleNoteFields {
+                    file: rel.clone(),
+                    task_id: task.id.as_ref().map(|i| i.to_string()),
+                    title: task.title.clone(),
+                    count,
+                });
+            }
+        }
     }
 }
 
@@ -1427,6 +1478,7 @@ pub fn check_project(project: &Project) -> CheckResult {
 
     // Note buckets, and notes that are not where the layout says.
     check_notes(project, &mut result);
+    check_multiple_note_fields(&project.frame_dir, &mut result);
 
     // Notes that already hold the same text twice — what the write guard now
     // refuses, found where it has already happened.

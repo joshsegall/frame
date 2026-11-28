@@ -1505,6 +1505,50 @@ const CASES: &[Case] = &[
         // `archive/` — is exactly what a repair would have to guess.
         repair: Repair::None,
     },
+    Case {
+        name: "multiple-note-fields",
+        provenance: "a line-by-line merge of a track file that kept both sides' \
+                     `- note:` lines, or a hand edit. Lace had five",
+        covers: &["multiple_note_fields"],
+        build: |root| {
+            let path = track_path(root);
+            let text = fs::read_to_string(&path).unwrap().replace(
+                "- [ ] `M-001` First task\n  - added: 2026-01-01\n",
+                "- [ ] `M-001` First task\n  - added: 2026-01-01\n  - note: ours\n  - note: theirs\n",
+            );
+            fs::write(&path, text).unwrap();
+            Built::Ok
+        },
+        expect: &[error(
+            "multiple_note_fields",
+            &[
+                ("file", Match::Eq("tracks/main.md")),
+                ("task_id", Match::Eq("M-001")),
+                ("count", Match::Eq("2")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
+    Case {
+        name: "multiple-note-fields-in-an-archive",
+        provenance: "the same shape archived by `fr clean` before anyone noticed",
+        covers: &[],
+        build: |root| {
+            write_archive(
+                root,
+                "# Archive \u{2014} main\n\n- [x] `M-900` Old work\n  - resolved: 2026-01-02\n  - note: one\n  - note: two\n",
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "multiple_note_fields",
+            &[
+                ("file", Match::Eq("archive/main.md")),
+                ("task_id", Match::Eq("M-900")),
+            ],
+        )],
+        repair: Repair::Clears,
+    },
     // --- external notes ---------------------------------------------------
     Case {
         name: "note-misplaced",

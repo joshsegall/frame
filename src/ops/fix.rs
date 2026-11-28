@@ -165,6 +165,15 @@ pub enum Repair {
     /// recovery log first.
     #[serde(rename = "settle_notes")]
     SettleNotes { task_ids: Vec<String> },
+    /// Join a task's `note:` fields into one, a blank line between each, in
+    /// file order — what `fr note` appending would have produced. No text is
+    /// removed.
+    #[serde(rename = "join_note_fields")]
+    JoinNoteFields {
+        file: String,
+        task_id: Option<String>,
+        title: String,
+    },
 }
 
 /// A section's name as it appears in the file, for messages.
@@ -192,7 +201,8 @@ impl Repair {
             Repair::CloseNoteFence { .. }
             | Repair::CloseInboxFence { .. }
             | Repair::MoveTaskToSection { .. }
-            | Repair::RewriteNoteBucket { .. } => false,
+            | Repair::RewriteNoteBucket { .. }
+            | Repair::JoinNoteFields { .. } => false,
             Repair::SettleNotes { .. } => true,
             Repair::DedupeArchivedTask { .. }
             | Repair::RemoveFrontierBackup { .. }
@@ -277,6 +287,14 @@ impl Repair {
                 format!(
                     "clear the in-flight marker for `{command}` (recovery could not complete it)"
                 )
+            }
+            Repair::JoinNoteFields {
+                file,
+                task_id,
+                title,
+            } => {
+                let who = task_id.clone().unwrap_or_else(|| format!("\"{title}\""));
+                format!("{who} in frame/{file}: join its note: fields into one")
             }
             Repair::RewriteNoteBucket { file } => {
                 format!("frame/{file}: rewrite in the form frame writes (no note changes)")
@@ -411,6 +429,21 @@ pub fn plan(check: &CheckResult) -> Vec<Repair> {
                 notes_rewrites.push(file.clone());
             }
             _ => {}
+        }
+    }
+    for error in &check.errors {
+        if let CheckError::MultipleNoteFields {
+            file,
+            task_id,
+            title,
+            ..
+        } = error
+        {
+            plan.push(Repair::JoinNoteFields {
+                file: file.clone(),
+                task_id: task_id.clone(),
+                title: title.clone(),
+            });
         }
     }
     for error in &check.errors {
@@ -604,6 +637,20 @@ pub fn apply(project: &mut Project, plan: &[Repair]) -> FixResult {
                     }),
                 }
             }
+            Repair::JoinNoteFields {
+                file,
+                task_id,
+                title,
+            } => match apply_join_note_fields(project, file, task_id.as_deref(), title) {
+                Ok(touched) => {
+                    result.also_touched.extend(touched);
+                    result.applied.push(repair.clone());
+                }
+                Err(reason) => result.skipped.push(SkippedRepair {
+                    repair: repair.clone(),
+                    reason,
+                }),
+            },
             Repair::RewriteNoteBucket { .. } | Repair::SettleNotes { .. } => {
                 let crate::model::config::NotesSettings::External { width } =
                     project.config.notes.effective()
@@ -775,6 +822,123 @@ fn apply_restore_archived_prefix(
     crate::io::project_io::save_archive(&project.frame_dir, &rel, &archive)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Join every `note:` field on `task` into one. Returns whether it changed.
+fn join_notes(task: &mut Task) -> bool {
+    let notes: Vec<String> = task
+        .metadata
+        .iter()
+        .filter_map(|m| match m {
+            Metadata::Note(n) => Some(crate::parse::bucket::normalize_note(n)),
+            _ => None,
+        })
+        .collect();
+    if notes.len() < 2 {
+        return false;
+    }
+    let joined: Vec<String> = notes.into_iter().filter(|n| !n.trim().is_empty()).collect();
+    task.metadata.retain(|m| !matches!(m, Metadata::Note(_)));
+    if !joined.is_empty() {
+        task.metadata.push(Metadata::Note(joined.join("\n\n")));
+    }
+    task.dirty = true;
+    true
+}
+
+/// The task a repair names in a tree: by ID when it has one, else by title.
+fn find_named<'a>(tasks: &'a mut [Task], id: Option<&str>, title: &str) -> Option<&'a mut Task> {
+    for t in tasks.iter_mut() {
+        let hit = match id {
+            Some(id) => t.id.as_deref() == Some(id),
+            None => t.id.is_none() && t.title == title,
+        };
+        if hit {
+            return Some(t);
+        }
+        if let Some(found) = find_named(&mut t.subtasks, id, title) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Join a task's note fields. A live track is changed in memory and returned
+/// for the caller to save, so no later save writes the old fields back; an
+/// archive file is read, changed and written here.
+fn apply_join_note_fields(
+    project: &mut Project,
+    file: &str,
+    task_id: Option<&str>,
+    title: &str,
+) -> Result<Vec<String>, String> {
+    if let Some(track_id) = project
+        .config
+        .tracks
+        .iter()
+        .find(|tc| tc.file == file)
+        .map(|tc| tc.id.clone())
+        && let Some((_, track)) = project.tracks.iter_mut().find(|(id, _)| *id == track_id)
+    {
+        for node in track.nodes.iter_mut() {
+            if let TrackNode::Section { tasks, .. } = node
+                && let Some(task) = find_named(tasks, task_id, title)
+            {
+                join_notes(task);
+                if let (Some(base), Some(id)) = (track.notes_base.as_mut(), task_id) {
+                    // Moved to its bucket by the save only if the bucket holds
+                    // nothing for it already; otherwise both stay for a person.
+                    if !base.notes.contains_key(id) {
+                        base.blocked.remove(id);
+                    }
+                }
+                return Ok(vec![track_id]);
+            }
+        }
+        return Err(format!(
+            "{} is no longer in frame/{file}",
+            task_id.unwrap_or(title)
+        ));
+    }
+    let frame_dir = project.frame_dir.clone();
+    let missing = || format!("{} is no longer in frame/{file}", task_id.unwrap_or(title));
+    if file.starts_with("archive/_tracks/") || file.starts_with("tracks/") {
+        let mut track = crate::io::project_io::read_track(&frame_dir, file).ok_or_else(missing)?;
+        let mut done = false;
+        for node in track.nodes.iter_mut() {
+            if let TrackNode::Section { tasks, .. } = node
+                && let Some(task) = find_named(tasks, task_id, title)
+            {
+                done = join_notes(task) || done;
+            }
+        }
+        if !done {
+            return Err(missing());
+        }
+        if let (Some(base), Some(id)) = (track.notes_base.as_mut(), task_id) {
+            // Moved to its bucket by the save only if the bucket holds
+            // nothing for it already; otherwise both stay for a person.
+            if !base.notes.contains_key(id) {
+                base.blocked.remove(id);
+            }
+        }
+        crate::io::project_io::save_track(&frame_dir, file, &track).map_err(|e| e.to_string())?;
+    } else {
+        let mut archive =
+            crate::io::project_io::read_archive(&frame_dir, file).ok_or_else(missing)?;
+        let task = find_named(&mut archive.tasks, task_id, title).ok_or_else(missing)?;
+        join_notes(task);
+        if let (Some(base), Some(id)) = (archive.notes_base.as_mut(), task_id) {
+            // Moved to its bucket by the save only if the bucket holds
+            // nothing for it already; otherwise both stay for a person.
+            if !base.notes.contains_key(id) {
+                base.blocked.remove(id);
+            }
+        }
+        crate::io::project_io::save_archive(&frame_dir, file, &archive)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Vec::new())
 }
 
 /// Every ID in `tasks`, including subtasks.

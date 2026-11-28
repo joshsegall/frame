@@ -707,7 +707,8 @@ pub(super) fn palette_check_project(app: &mut App) {
                 | check::CheckError::OrphanNote { .. }
                 | check::CheckError::NoteBucketPreamble { .. }
                 | check::CheckError::StrayNotesFile { .. }
-                | check::CheckError::NotesInInlineLayout { .. }) => {
+                | check::CheckError::NotesInInlineLayout { .. }
+                | check::CheckError::MultipleNoteFields { .. }) => {
                     e.notes_message().unwrap_or_default()
                 }
                 check::CheckError::DuplicateSection {
