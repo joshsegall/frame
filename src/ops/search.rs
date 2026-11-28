@@ -376,6 +376,8 @@ mod tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         }
     }
 

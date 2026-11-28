@@ -856,3 +856,31 @@ mod tests {
         );
     }
 }
+
+/// Paths under `frame_dir` with uncommitted changes — modified, staged, deleted
+/// or untracked — as `git status --porcelain` names them, relative to the repo
+/// root. Ignored files are not listed, so every working-copy-local file is left
+/// out by the project's `frame/.*` pattern.
+///
+/// `None` when `frame_dir` is not in a repository or git cannot run: a caller
+/// asking "is it safe to restructure these files?" then has no git to undo with,
+/// and decides for itself what that means.
+pub fn uncommitted_under(frame_dir: &Path) -> Option<Vec<String>> {
+    repo_paths(frame_dir)?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(frame_dir)
+        .args(["status", "--porcelain", "--untracked-files=all", "--", "."])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(
+        text.lines()
+            .filter(|l| l.len() > 3)
+            .map(|l| l[3..].trim().to_string())
+            .collect(),
+    )
+}

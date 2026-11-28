@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model::config::ProjectConfig;
+use crate::model::archive::Archive;
+use crate::model::config::{NotesSettings, ProjectConfig};
 use crate::model::inbox::Inbox;
 use crate::model::project::Project;
 use crate::model::task::Task;
@@ -193,6 +194,8 @@ pub fn load_project(root: &Path) -> Result<Project, ProjectError> {
     let config: ProjectConfig = toml::from_str(&config_text)?;
 
     // Load tracks
+    let notes = config.notes.effective();
+    let mut cache = crate::io::notes::BucketCache::new(&frame_dir);
     let mut tracks = Vec::new();
     for track_config in &config.tracks {
         let track_path = frame_dir.join(&track_config.file);
@@ -202,7 +205,8 @@ pub fn load_project(root: &Path) -> Result<Project, ProjectError> {
                     path: track_path.clone(),
                     source: e,
                 })?;
-            let track = parse_track(&track_text);
+            let mut track = parse_track(&track_text);
+            attach_track_with(&mut cache, notes, &mut track);
             tracks.push((track_config.id.clone(), track));
         }
     }
@@ -260,6 +264,8 @@ pub fn load_archives(
         return Ok(Vec::new());
     }
 
+    let notes = crate::io::notes::settings_or_inline(frame_dir);
+    let mut cache = crate::io::notes::BucketCache::new(frame_dir);
     let mut archives = Vec::new();
     let entries = fs::read_dir(&archive_dir).map_err(|e| ProjectError::ReadError {
         path: archive_dir.clone(),
@@ -291,8 +297,11 @@ pub fn load_archives(
             source: e,
         })?;
 
-        let tasks = crate::parse::parse_archive(&content).tasks;
+        let mut tasks = crate::parse::parse_archive(&content).tasks;
         if !tasks.is_empty() {
+            if let NotesSettings::External { width } = notes {
+                crate::io::notes::attach_with(&mut cache, width, &mut tasks);
+            }
             archives.push((track_id, tasks));
         }
     }
@@ -339,6 +348,8 @@ pub fn archived_task_lists(frame_dir: &Path) -> Vec<ArchivedTasks> {
         }
     }
 
+    let notes = crate::io::notes::settings_or_inline(frame_dir);
+    let mut cache = crate::io::notes::BucketCache::new(frame_dir);
     let mut whole = Vec::new();
     if let Ok(entries) = fs::read_dir(frame_dir.join("archive").join("_tracks")) {
         for entry in entries.flatten() {
@@ -352,7 +363,8 @@ pub fn archived_task_lists(frame_dir: &Path) -> Vec<ArchivedTasks> {
             let Some(track_id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let track = parse_track(&content);
+            let mut track = parse_track(&content);
+            attach_track_with(&mut cache, notes, &mut track);
             let mut tasks = Vec::new();
             for node in &track.nodes {
                 if let crate::model::track::TrackNode::Section { tasks: section, .. } = node {
@@ -372,9 +384,138 @@ pub fn archived_task_lists(frame_dir: &Path) -> Vec<ArchivedTasks> {
     out
 }
 
+/// Attach notes from the buckets to every task in `track`, recording what was
+/// found as its base. A no-op in the inline layout.
+pub fn attach_track_with(
+    cache: &mut crate::io::notes::BucketCache,
+    notes: NotesSettings,
+    track: &mut Track,
+) {
+    let NotesSettings::External { width } = notes else {
+        return;
+    };
+    let mut base = crate::model::notes::NotesBase::default();
+    for node in track.nodes.iter_mut() {
+        if let crate::model::track::TrackNode::Section { tasks, .. } = node {
+            let found = crate::io::notes::attach_with(cache, width, tasks);
+            base.notes.extend(found.notes);
+            base.blocked.extend(found.blocked);
+        }
+    }
+    track.notes_base = Some(base);
+}
+
+/// [`attach_track_with`] for one track read on its own.
+pub fn attach_track(frame_dir: &Path, track: &mut Track) {
+    let mut cache = crate::io::notes::BucketCache::new(frame_dir);
+    attach_track_with(
+        &mut cache,
+        crate::io::notes::settings_or_inline(frame_dir),
+        track,
+    );
+}
+
+/// Attach notes to an archive's tasks, recording what was found as its base.
+pub fn attach_archive(frame_dir: &Path, archive: &mut Archive) {
+    if let NotesSettings::External { width } = crate::io::notes::settings_or_inline(frame_dir) {
+        archive.notes_base = Some(crate::io::notes::attach(
+            frame_dir,
+            width,
+            &mut archive.tasks,
+        ));
+    }
+}
+
+/// Read and parse a track file with its notes attached. `None` if it cannot be
+/// read.
+pub fn read_track(frame_dir: &Path, file_path: &str) -> Option<Track> {
+    let text = fs::read_to_string(frame_dir.join(file_path)).ok()?;
+    let mut track = parse_track(&text);
+    attach_track(frame_dir, &mut track);
+    Some(track)
+}
+
+/// Read and parse an archive file with its notes attached. `None` if it cannot
+/// be read.
+pub fn read_archive(frame_dir: &Path, file_path: &str) -> Option<Archive> {
+    let text = fs::read_to_string(frame_dir.join(file_path)).ok()?;
+    let mut archive = crate::parse::parse_archive(&text);
+    attach_archive(frame_dir, &mut archive);
+    Some(archive)
+}
+
+/// The notes settings a write must honour. An unreadable config is an error,
+/// never a silent fall back to inline: writing notes into a track file of an
+/// external project is exactly the damage this layout exists to avoid.
+fn write_settings(frame_dir: &Path) -> Result<NotesSettings, ProjectError> {
+    crate::io::notes::settings(frame_dir)
+        .map_err(|e| ProjectError::IoError(std::io::Error::other(e)))
+}
+
+/// Send each note a save could not write to the recovery log. The bucket kept
+/// the version on disk, which changed since this copy was loaded.
+fn log_note_conflicts(frame_dir: &Path, file_path: &str, report: &crate::io::notes::SaveReport) {
+    for c in &report.conflicts {
+        crate::io::recovery::log_recovery(
+            frame_dir,
+            crate::io::recovery::RecoveryEntry {
+                timestamp: chrono::Utc::now(),
+                category: crate::io::recovery::RecoveryCategory::Conflict,
+                description: format!("note for {} changed on disk and here", c.id),
+                fields: vec![
+                    ("Task".to_string(), c.id.clone()),
+                    ("Bucket".to_string(), c.bucket.clone()),
+                    ("Source".to_string(), file_path.to_string()),
+                ],
+                body: c.ours.clone().unwrap_or_default(),
+            },
+        );
+    }
+}
+
+/// Write `content` to `file_path`, logging it to the recovery log if the write
+/// fails.
+fn write_task_file(
+    frame_dir: &Path,
+    file_path: &str,
+    what: &str,
+    content: String,
+) -> Result<(), ProjectError> {
+    let full_path = frame_dir.join(file_path);
+    if let Err(e) = crate::io::recovery::atomic_write(&full_path, content.as_bytes()) {
+        crate::io::recovery::log_recovery(
+            frame_dir,
+            crate::io::recovery::RecoveryEntry {
+                timestamp: chrono::Utc::now(),
+                category: crate::io::recovery::RecoveryCategory::Write,
+                description: format!("{what} write failed"),
+                fields: vec![
+                    ("Target".to_string(), file_path.to_string()),
+                    ("Error".to_string(), e.to_string()),
+                ],
+                body: content,
+            },
+        );
+        return Err(ProjectError::ReadError {
+            path: full_path,
+            source: e,
+        });
+    }
+    Ok(())
+}
+
 /// Save a track file back to disk
 pub fn save_track(frame_dir: &Path, file_path: &str, track: &Track) -> Result<(), ProjectError> {
-    let full_path = frame_dir.join(file_path);
+    save_track_reporting(frame_dir, file_path, track).map(|_| ())
+}
+
+/// [`save_track`], returning what it did to the note buckets. A session that
+/// keeps the track in memory sets the report's `new_base` on it.
+pub fn save_track_reporting(
+    frame_dir: &Path,
+    file_path: &str,
+    track: &Track,
+) -> Result<crate::io::notes::SaveReport, ProjectError> {
     // A track carrying two sections of one kind is healed on its way out, by
     // whatever write happens to come next.
     //
@@ -395,27 +536,68 @@ pub fn save_track(frame_dir: &Path, file_path: &str, track: &Track) -> Result<()
     } else {
         track
     };
-    let content = crate::parse::serialize_track(track);
-    if let Err(e) = crate::io::recovery::atomic_write(&full_path, content.as_bytes()) {
-        crate::io::recovery::log_recovery(
-            frame_dir,
-            crate::io::recovery::RecoveryEntry {
-                timestamp: chrono::Utc::now(),
-                category: crate::io::recovery::RecoveryCategory::Write,
-                description: "track write failed".to_string(),
-                fields: vec![
-                    ("Target".to_string(), file_path.to_string()),
-                    ("Error".to_string(), e.to_string()),
-                ],
-                body: content,
-            },
-        );
-        return Err(ProjectError::ReadError {
-            path: full_path,
-            source: e,
-        });
+    let NotesSettings::External { width } = write_settings(frame_dir)? else {
+        let content = crate::parse::serialize_track(track);
+        write_task_file(frame_dir, file_path, "track", content)?;
+        return Ok(crate::io::notes::SaveReport::default());
+    };
+
+    let blocked = track
+        .notes_base
+        .as_ref()
+        .map(|b| b.blocked.clone())
+        .unwrap_or_default();
+    let mut stripped = track.clone();
+    let mut all_tasks = Vec::new();
+    for node in stripped.nodes.iter_mut() {
+        if let crate::model::track::TrackNode::Section { tasks, .. } = node {
+            all_tasks.extend(tasks.iter().cloned());
+            *tasks = crate::io::notes::strip(tasks, &blocked);
+        }
     }
-    Ok(())
+    let content = crate::parse::serialize_track(&stripped);
+    let report = crate::io::notes::save_file(
+        frame_dir,
+        width,
+        &all_tasks,
+        track.notes_base.as_ref(),
+        || write_task_file(frame_dir, file_path, "track", content),
+    )?;
+    log_note_conflicts(frame_dir, file_path, &report);
+    Ok(report)
+}
+
+/// Save an archive file (`archive/<track>.md`) back to disk, notes and all.
+///
+/// Every archive write goes through here, so the external layout cannot be
+/// bypassed by a caller that formats the file itself.
+pub fn save_archive(
+    frame_dir: &Path,
+    file_path: &str,
+    archive: &Archive,
+) -> Result<crate::io::notes::SaveReport, ProjectError> {
+    let NotesSettings::External { width } = write_settings(frame_dir)? else {
+        let content = crate::parse::serialize_archive(archive);
+        write_task_file(frame_dir, file_path, "archive", content)?;
+        return Ok(crate::io::notes::SaveReport::default());
+    };
+    let blocked = archive
+        .notes_base
+        .as_ref()
+        .map(|b| b.blocked.clone())
+        .unwrap_or_default();
+    let mut stripped = archive.clone();
+    stripped.tasks = crate::io::notes::strip(&archive.tasks, &blocked);
+    let content = crate::parse::serialize_archive(&stripped);
+    let report = crate::io::notes::save_file(
+        frame_dir,
+        width,
+        &archive.tasks,
+        archive.notes_base.as_ref(),
+        || write_task_file(frame_dir, file_path, "archive", content),
+    )?;
+    log_note_conflicts(frame_dir, file_path, &report);
+    Ok(report)
 }
 
 /// Save the inbox file back to disk

@@ -880,6 +880,8 @@ const CLASSIFICATION: &[(&str, Class)] = &[
     // Writes .gitignore/.gitattributes/.git/config. Its `--json` surface reports
     // what it did, not a listing of project content.
     ("git", Class::Write),
+    // Rewrites where notes live; reports what it did, not project content.
+    ("layout", Class::Write),
     ("add", Class::Write),
     ("push", Class::Write),
     ("sub", Class::Write),
@@ -1577,6 +1579,7 @@ const JSON_SURFACE: &[JsonRow] = &[
         json: Json::Yes,
     },
     jrow(&["git", "setup"], Json::Yes),
+    jrow(&["layout", "notes", "external"], Json::Yes),
     // Maintenance.
     jrow(&["clean"], Json::Yes),
     jrow(&["clean", "--normalize"], Json::Yes),
@@ -1925,6 +1928,7 @@ const DRY_RUN_SURFACE: &[DryRunRow] = &[
     },
     drow_outside(&["projects", "prune"]),
     drow_outside(&["git", "setup"]),
+    drow(&["layout", "notes", "external"], DryRun::Yes),
     // Writes whose real run may legitimately be a no-op on this fixture.
     DryRunRow {
         setup: &[],

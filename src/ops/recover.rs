@@ -125,6 +125,57 @@ fn apply(project: &mut Project, marker: &Marker) -> Outcome {
             title,
             track_id,
         } => recover_triage(project, operation, *index, title, track_id),
+        Operation::NotesLayout { layout, width } => {
+            recover_notes_layout(project, operation, layout, *width)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notes layout
+// ---------------------------------------------------------------------------
+
+/// Run the conversion again. It reads every note from wherever it is, so the
+/// state the interruption left — some buckets written, some track files
+/// rewritten, the settings old or new — converges on the same result. Then
+/// reload, since the project in memory was read in whichever layout the
+/// settings claimed at the time.
+fn recover_notes_layout(
+    project: &mut Project,
+    operation: String,
+    layout: &str,
+    width: Option<u32>,
+) -> Outcome {
+    let target = match layout {
+        "external" => crate::model::config::NotesSettings::External {
+            width: width.unwrap_or(crate::model::config::DEFAULT_BUCKET_WIDTH),
+        },
+        _ => crate::model::config::NotesSettings::Inline,
+    };
+    let threshold = project
+        .config
+        .limits
+        .track_warn_bytes
+        .map(|b| b.0)
+        .unwrap_or(512 * 1024);
+    match crate::ops::layout::convert(&project.frame_dir, target, false, threshold) {
+        Ok(report) => {
+            if let Ok(reloaded) = project_io::load_project(&project.root) {
+                *project = reloaded;
+            }
+            if report.unchanged {
+                Outcome::AlreadyComplete { operation }
+            } else {
+                Outcome::Completed {
+                    operation,
+                    steps: vec![format!("finished converting notes to {}", report.to)],
+                }
+            }
+        }
+        Err(e) => Outcome::Indeterminate {
+            operation,
+            reason: e.to_string(),
+        },
     }
 }
 

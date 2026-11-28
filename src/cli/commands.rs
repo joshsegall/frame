@@ -91,6 +91,50 @@ pub enum Commands {
     Merge(MergeArgs),
     /// Git integration for this clone
     Git(GitCmd),
+    /// Change where the project keeps files (see `fr layout notes --help`)
+    Layout(LayoutCmd),
+}
+
+// ---------------------------------------------------------------------------
+// Layout args
+// ---------------------------------------------------------------------------
+
+#[derive(Args)]
+pub struct LayoutCmd {
+    #[command(subcommand)]
+    pub action: LayoutAction,
+}
+
+#[derive(Subcommand)]
+pub enum LayoutAction {
+    /// Move task notes into bucket files under frame/notes/ (`external`), or
+    /// back into the track and archive files (`inline`)
+    ///
+    /// Converts the whole project at once and refuses while frame/ has
+    /// uncommitted changes, so the result is one commit you can undo. Run on a
+    /// project that is already external, `external --width N` rebuckets every
+    /// note at the new width.
+    Notes(LayoutNotesArgs),
+}
+
+#[derive(Args)]
+pub struct LayoutNotesArgs {
+    /// `external` or `inline`
+    #[arg(value_enum)]
+    pub layout: NotesLayoutArg,
+    /// How many top-level task numbers share one bucket file (external only;
+    /// default 50)
+    #[arg(long)]
+    pub width: Option<u32>,
+    /// Preview without writing: report what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum NotesLayoutArg {
+    Inline,
+    External,
 }
 
 // ---------------------------------------------------------------------------

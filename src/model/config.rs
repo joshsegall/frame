@@ -19,6 +19,104 @@ pub struct ProjectConfig {
     pub recovery: RecoveryConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Where task notes live. Absent for a project that never converted, and
+    /// written only by `fr layout notes`.
+    #[serde(default, skip_serializing_if = "NotesConfig::is_default")]
+    pub notes: NotesConfig,
+    /// The on-disk format version, written as [`FORMAT_EXTERNAL_NOTES`] when a
+    /// project converts to external notes. A binary that sees a higher value
+    /// than [`FORMAT_SUPPORTED`] refuses to write. Absent means the original
+    /// format, which every binary understands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<u32>,
+}
+
+/// The highest `format` this binary can write.
+pub const FORMAT_SUPPORTED: u32 = 2;
+
+/// The `format` a project gains when it converts to external notes.
+pub const FORMAT_EXTERNAL_NOTES: u32 = 2;
+
+/// Where a project keeps task notes. See `doc/format.md`, "External notes".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotesLayout {
+    /// Notes sit under their task in the track or archive file.
+    #[default]
+    Inline,
+    /// Notes sit in bucket files under `frame/notes/<PREFIX>/`, keyed by ID.
+    External,
+}
+
+impl std::fmt::Display for NotesLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotesLayout::Inline => write!(f, "inline"),
+            NotesLayout::External => write!(f, "external"),
+        }
+    }
+}
+
+/// `[notes]` in project.toml.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotesConfig {
+    #[serde(default)]
+    pub layout: NotesLayout,
+    /// How many top-level ID numbers share one bucket file. Written when the
+    /// project converts and changed only by `fr layout notes external --width`,
+    /// so a later change to the default cannot move existing notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_width: Option<u32>,
+}
+
+/// The bucket width `fr layout notes external` uses when none is given.
+pub const DEFAULT_BUCKET_WIDTH: u32 = 50;
+
+impl NotesConfig {
+    pub fn is_default(&self) -> bool {
+        *self == NotesConfig::default()
+    }
+
+    /// The layout and, when external, the width — the pair everything that
+    /// reads or writes notes is keyed on.
+    pub fn effective(&self) -> NotesSettings {
+        match self.layout {
+            NotesLayout::Inline => NotesSettings::Inline,
+            NotesLayout::External => NotesSettings::External {
+                width: self.bucket_width.unwrap_or(DEFAULT_BUCKET_WIDTH).max(1),
+            },
+        }
+    }
+}
+
+/// The resolved notes layout: what a reader or writer actually acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotesSettings {
+    Inline,
+    External { width: u32 },
+}
+
+impl NotesSettings {
+    pub fn is_external(self) -> bool {
+        matches!(self, NotesSettings::External { .. })
+    }
+}
+
+impl std::fmt::Display for NotesSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotesSettings::Inline => write!(f, "inline"),
+            NotesSettings::External { width } => write!(f, "external, width {}", width),
+        }
+    }
+}
+
+impl ProjectConfig {
+    /// Whether this binary may write a project with this config: `false` when
+    /// the project declares a newer `format` than [`FORMAT_SUPPORTED`].
+    pub fn format_is_writable(&self) -> bool {
+        self.format.is_none_or(|f| f <= FORMAT_SUPPORTED)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

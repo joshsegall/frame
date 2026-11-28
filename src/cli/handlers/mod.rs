@@ -85,6 +85,7 @@ fn dispatch_command(
 
             // Repo configuration, not project content
             Commands::Git(args) => cmd_git(args, json),
+            Commands::Layout(args) => cmd_layout(args, json),
 
             // Project registry (doesn't require a project context)
             Commands::Projects(args) => cmd_projects(args, json),
@@ -482,18 +483,35 @@ fn print_task_detail(
     ancestors: &[&Task],
     archived: Option<&ArchivedIn>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // In the external notes layout, where the note is kept: the second file a
+    // reader of this task may want to open.
+    let note_file = discover_project_root()
+        .ok()
+        .and_then(|root| crate::io::notes::bucket_for(&root.join("frame"), task))
+        .map(|rel| format!("frame/{rel}"));
     if json {
         let mut tj = task_to_json(task);
         tj.archived = archived.cloned();
+        tj.note_file = note_file;
         // JSON always includes ancestors
         tj.ancestors = ancestors.iter().map(|a| task_to_json(a)).collect();
         println!("{}", serde_json::to_string_pretty(&tj)?);
-    } else if args.context {
-        for line in format_task_detail_with_context(ancestors, task, archived) {
-            println!("{}", line);
-        }
     } else {
-        for line in format_task_detail(task, archived) {
+        let mut lines = if args.context {
+            format_task_detail_with_context(ancestors, task, archived)
+        } else {
+            format_task_detail(task, archived)
+        };
+        if let Some(f) = note_file {
+            // Under the task's own fields, above its subtasks.
+            let at = lines
+                .iter()
+                .rposition(|l| l.trim() == "subtasks:")
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(lines.len());
+            lines.insert(at, format!("note file: {f}"));
+        }
+        for line in lines {
             println!("{}", line);
         }
     }
@@ -2128,8 +2146,157 @@ fn lock_and_load() -> Result<(Project, FileLock), Box<dyn std::error::Error>> {
     let root = discover_project_root()?;
     let lock = FileLock::acquire_default(&root.join("frame"))?;
     let mut project = load_project_at(&root)?;
+    // A project written by a newer frame may hold files this one does not
+    // know how to keep intact, so no write command touches it.
+    if !project.config.format_is_writable() {
+        return Err(format_refusal(&project).into());
+    }
     recover_under_lock(&mut project)?;
     Ok((project, lock))
+}
+
+/// `fr layout notes external|inline [--width N]`.
+fn cmd_layout(args: LayoutCmd, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let LayoutAction::Notes(args) = args.action;
+    dryrun::arm(args.dry_run);
+    let target = match args.layout {
+        NotesLayoutArg::Inline => {
+            if args.width.is_some() {
+                return Err("--width applies only to `fr layout notes external`".into());
+            }
+            crate::model::config::NotesSettings::Inline
+        }
+        NotesLayoutArg::External => {
+            let width = args
+                .width
+                .unwrap_or(crate::model::config::DEFAULT_BUCKET_WIDTH);
+            if width == 0 {
+                return Err("--width must be at least 1".into());
+            }
+            crate::model::config::NotesSettings::External { width }
+        }
+    };
+    let (project, _lock) = lock_and_load()?;
+    if !project.config.format_is_writable() {
+        return Err(format_refusal(&project).into());
+    }
+    crate::ops::layout::check_working_copy(&project.frame_dir)?;
+    let threshold = project
+        .config
+        .limits
+        .track_warn_bytes
+        .map(|b| b.0)
+        .unwrap_or(512 * 1024);
+    let report = crate::ops::layout::convert(&project.frame_dir, target, true, threshold)?;
+
+    if json {
+        let out = serde_json::json!({
+            "from": report.from,
+            "to": report.to,
+            "notes": report.notes,
+            "unchanged": report.unchanged,
+            "files_written": report.files_written,
+            "buckets_created": report.buckets_created,
+            "buckets_removed": report.buckets_removed,
+            "largest_bucket": report.largest_bucket.as_ref().map(|(p, s)| serde_json::json!({"path": p, "bytes": s})),
+            "oversized_buckets": report.oversized.iter().map(|(p, s)| serde_json::json!({"path": p, "bytes": s})).collect::<Vec<_>>(),
+            "empty_notes_dropped": report.empty_notes_dropped,
+            "non_canonical": report.non_canonical,
+            "orphan_notes": report.orphans,
+        });
+        println!("{}", serde_json::to_string_pretty(&with_dry_run(out))?);
+        return Ok(());
+    }
+
+    if report.unchanged {
+        println!("notes are already {} — nothing to do", report.to);
+        return Ok(());
+    }
+    let would = if dryrun::is_active() {
+        "would convert "
+    } else {
+        ""
+    };
+    println!("{would}notes: {} → {}", report.from, report.to);
+    println!("  {} notes", report.notes);
+    if !report.buckets_created.is_empty() {
+        println!("  {} bucket files created", report.buckets_created.len());
+    }
+    if !report.buckets_removed.is_empty() {
+        println!("  {} bucket files removed", report.buckets_removed.len());
+    }
+    let others: Vec<&String> = report
+        .files_written
+        .iter()
+        .filter(|f| !f.starts_with("notes/"))
+        .collect();
+    if !others.is_empty() {
+        println!("  rewrote:");
+        for f in others {
+            println!("    frame/{f}");
+        }
+    }
+    if let Some((path, size)) = &report.largest_bucket {
+        println!(
+            "  largest bucket: frame/{path} ({})",
+            human_bytes(*size as u64)
+        );
+    }
+    for (path, size) in &report.oversized {
+        println!(
+            "  warning: frame/{path} is {} — consider a smaller --width before committing",
+            human_bytes(*size as u64)
+        );
+    }
+    if report.empty_notes_dropped > 0 {
+        println!(
+            "  dropped {} empty note: fields",
+            report.empty_notes_dropped
+        );
+    }
+    if !report.non_canonical.is_empty() {
+        println!(
+            "  {} task(s) were not in canonical form and were rewritten, so converting back will              not give the same bytes for them: {}",
+            report.non_canonical.len(),
+            report.non_canonical.join(", ")
+        );
+        println!("  (run `fr clean --normalize` first if you want an exact round trip)");
+    }
+    if !report.orphans.is_empty() {
+        println!(
+            "  {} note(s) match no task and were kept in their buckets: {} (see `fr check`)",
+            report.orphans.len(),
+            report.orphans.join(", ")
+        );
+    }
+    if dryrun::is_active() {
+        return Ok(());
+    }
+    println!();
+    println!("Commit the result as a single commit. To undo, revert that commit.");
+    println!("Merge or rebase other worktrees and branches onto it soon; `fr check` reports");
+    println!("notes a branch from before the conversion brings back inline.");
+    Ok(())
+}
+
+fn human_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{} KB", n / 1024)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+/// Why this binary will not write a project whose `format` is newer than it.
+fn format_refusal(project: &Project) -> String {
+    format!(
+        "this project uses format {} and this fr understands up to {}; upgrade fr before \
+         changing it",
+        project.config.format.unwrap_or(0),
+        crate::model::config::FORMAT_SUPPORTED
+    )
 }
 
 /// Complete any interrupted operation. The project lock must already be held.
@@ -4951,7 +5118,7 @@ fn cmd_delete(args: DeleteArgs, json: bool) -> Result<(), Box<dyn std::error::Er
             .ok_or_else(|| format!("track not found: {}", track_id))?;
         let task = task_ops::find_task_in_track(track, task_id)
             .ok_or_else(|| format!("task not found: {}", task_id))?;
-        let source_text = crate::parse::serialize_tasks(std::slice::from_ref(task), 0).join("\n");
+        let source_text = crate::io::notes::serialize_with_notes(task);
 
         let track = find_track_mut(&mut project, track_id)
             .ok_or_else(|| format!("track not found: {}", track_id))?;
@@ -5089,7 +5256,6 @@ fn whole_track_archive_files(frame_dir: &std::path::Path) -> Vec<PathBuf> {
 
 fn cmd_actor_merge(args: ActorMergeArgs, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     dryrun::arm(args.dry_run);
-    use crate::io::recovery::atomic_write;
     use crate::model::archive::Archive;
     use crate::model::task_id::{TaskId, actor_namespace};
     use crate::ops::actor_merge::ProseHit;
@@ -5143,7 +5309,8 @@ fn cmd_actor_merge(args: ActorMergeArgs, json: bool) -> Result<(), Box<dyn std::
     let mut archives: Vec<(PathBuf, Archive)> = Vec::new();
     for path in done_archive_files(&frame_dir) {
         let content = std::fs::read_to_string(&path)?;
-        let archive = crate::parse::parse_archive(&content);
+        let mut archive = crate::parse::parse_archive(&content);
+        project_io::attach_archive(&frame_dir, &mut archive);
         actor_merge::collect_ids(&archive.tasks, &mut all_ids);
         archives.push((path, archive));
     }
@@ -5156,7 +5323,8 @@ fn cmd_actor_merge(args: ActorMergeArgs, json: bool) -> Result<(), Box<dyn std::
     let mut track_archives: Vec<(PathBuf, Track)> = Vec::new();
     for path in whole_track_archive_files(&frame_dir) {
         let content = std::fs::read_to_string(&path)?;
-        let track = crate::parse::parse_track(&content);
+        let mut track = crate::parse::parse_track(&content);
+        project_io::attach_track(&frame_dir, &mut track);
         actor_merge::collect_ids_in_track(&track, &mut all_ids);
         track_archives.push((path, track));
     }
@@ -5249,13 +5417,19 @@ fn cmd_actor_merge(args: ActorMergeArgs, json: bool) -> Result<(), Box<dyn std::
         for tid in &changed_tracks {
             save_track(&project, tid)?;
         }
+        let rel = |path: &Path| {
+            path.strip_prefix(&frame_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string()
+        };
         for &i in &changed_archives {
             let (path, archive) = &archives[i];
-            atomic_write(path, crate::parse::serialize_archive(archive).as_bytes())?;
+            project_io::save_archive(&frame_dir, &rel(path), archive)?;
         }
         for &i in &changed_track_archives {
             let (path, track) = &track_archives[i];
-            atomic_write(path, crate::parse::serialize_track(track).as_bytes())?;
+            project_io::save_track(&frame_dir, &rel(path), track)?;
         }
         for tok in &retire {
             reg.retire(tok, &actors::today())?;

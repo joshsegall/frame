@@ -276,6 +276,8 @@ mod tests {
                 ui: Default::default(),
                 recovery: Default::default(),
                 limits: Default::default(),
+                notes: Default::default(),
+                format: None,
             },
             tracks: vec![("main".to_string(), parse_track(track_md))],
             inbox: None,

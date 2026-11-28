@@ -10370,3 +10370,386 @@ fn track_rename_prefix_honors_project_dir() {
         "the rename rewrote the caller's project"
     );
 }
+
+// ---------------------------------------------------------------------------
+// External notes: `fr layout notes` and every path that re-keys a task
+// ---------------------------------------------------------------------------
+
+/// Every committed file under `frame/` — dotfiles excluded, as git would — by
+/// path relative to `frame/`.
+fn frame_snapshot(root: &Path) -> std::collections::BTreeMap<String, String> {
+    fn rec(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                rec(base, &p, out);
+            } else {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().to_string();
+                out.insert(rel, fs::read_to_string(&p).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let frame = root.join("frame");
+    rec(&frame, &frame, &mut out);
+    out
+}
+
+/// The shared fixture with notes on top-level tasks and a subtask, written
+/// through `fr note` so every noted task is in canonical form.
+fn noted_project(root: &Path) {
+    create_test_project(root);
+    run_fr_ok(
+        root,
+        &["note", "M-001", "First note\n\n## M-002\nsecond para"],
+    );
+    run_fr_ok(root, &["note", "M-003.1", "subtask note"]);
+    run_fr_ok(root, &["note", "S-002", "side note"]);
+}
+
+fn note_of(root: &Path, id: &str) -> Option<String> {
+    let out = run_fr_ok(root, &["show", id, "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    v["note"].as_str().map(str::to_string)
+}
+
+fn bucket_text(root: &Path, rel: &str) -> Option<String> {
+    fs::read_to_string(root.join("frame").join(rel)).ok()
+}
+
+#[test]
+fn layout_round_trip_inline_external_inline_is_byte_identical() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    let before = frame_snapshot(tmp.path());
+
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let external = frame_snapshot(tmp.path());
+    assert!(
+        external.contains_key("notes/M/0000.md"),
+        "{:?}",
+        external.keys()
+    );
+    assert!(external.contains_key("notes/S/0000.md"));
+    assert!(
+        !external["tracks/main.md"].contains("note:"),
+        "{}",
+        external["tracks/main.md"]
+    );
+    // The subtask's note sits in its parent's bucket, and the heading-shaped
+    // line inside a note is escaped.
+    let m = &external["notes/M/0000.md"];
+    assert!(m.contains("## M-003.1\n\nsubtask note\n"), "{m}");
+    assert!(m.contains("\n\\## M-002\n"), "{m}");
+    assert!(external["project.toml"].contains("layout = \"external\""));
+
+    // Every note reads back the same in the external layout.
+    assert_eq!(
+        note_of(tmp.path(), "M-001").as_deref(),
+        Some("First note\n\n## M-002\nsecond para")
+    );
+    assert_eq!(
+        note_of(tmp.path(), "M-003.1").as_deref(),
+        Some("subtask note")
+    );
+
+    run_fr_ok(tmp.path(), &["layout", "notes", "inline"]);
+    assert_eq!(frame_snapshot(tmp.path()), before);
+}
+
+#[test]
+fn rebucketing_and_back_is_byte_identical() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    // Spread notes over more than one bucket at width 2.
+    run_fr_ok(tmp.path(), &["note", "M-010", "parked note"]);
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let at50 = frame_snapshot(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external", "--width", "2"]);
+    let at2 = frame_snapshot(tmp.path());
+    assert!(at2.contains_key("notes/M/0010.md"), "{:?}", at2.keys());
+    assert!(at2.contains_key("notes/M/0000.md"));
+    assert_eq!(note_of(tmp.path(), "M-010").as_deref(), Some("parked note"));
+    run_fr_ok(
+        tmp.path(),
+        &["layout", "notes", "external", "--width", "50"],
+    );
+    assert_eq!(frame_snapshot(tmp.path()), at50);
+}
+
+#[test]
+fn a_note_is_written_to_its_bucket_and_the_track_is_untouched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let before = frame_snapshot(tmp.path());
+
+    run_fr_ok(tmp.path(), &["note", "M-002", "a new note"]);
+    let after = frame_snapshot(tmp.path());
+    assert_eq!(after["tracks/main.md"], before["tracks/main.md"]);
+    assert_ne!(after["notes/M/0000.md"], before["notes/M/0000.md"]);
+    assert_eq!(note_of(tmp.path(), "M-002").as_deref(), Some("a new note"));
+
+    // An edit that does not touch a note leaves every bucket alone.
+    run_fr_ok(tmp.path(), &["title", "M-001", "Renamed"]);
+    let later = frame_snapshot(tmp.path());
+    assert_eq!(later["notes/M/0000.md"], after["notes/M/0000.md"]);
+    assert_ne!(later["tracks/main.md"], after["tracks/main.md"]);
+}
+
+/// One test per path that rewrites IDs: the note follows the new ID, the old
+/// section is gone, and a bucket left empty is deleted.
+#[test]
+fn a_note_follows_its_task_through_every_rekey() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+
+    // Cross-track move: S-002's note goes to the M folder, and S/0000.md,
+    // which held only that note, is deleted.
+    let out = run_fr_ok(tmp.path(), &["mv", "S-002", "--track", "main", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let moved = v["tasks"][0]["id"]
+        .as_str()
+        .or_else(|| v["id"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("no id in {out}"));
+    assert_eq!(note_of(tmp.path(), &moved).as_deref(), Some("side note"));
+    assert!(bucket_text(tmp.path(), "notes/S/0000.md").is_none());
+    assert!(
+        !tmp.path().join("frame/notes/S").exists(),
+        "empty prefix folder left behind"
+    );
+
+    // Promote: M-003.1 becomes a top-level task with a new ID.
+    let out = run_fr_ok(tmp.path(), &["mv", "M-003.1", "--promote"]);
+    let promoted = out.split_whitespace().nth(2).unwrap().to_string();
+    assert_eq!(
+        note_of(tmp.path(), &promoted).as_deref(),
+        Some("subtask note")
+    );
+    let m = bucket_text(tmp.path(), "notes/M/0000.md").unwrap();
+    assert!(!m.contains("## M-003.1\n"), "{m}");
+
+    // Prefix rename rewrites every ID with that prefix, notes included.
+    run_fr_ok(
+        tmp.path(),
+        &["track", "rename", "main", "--prefix", "MN", "--yes"],
+    );
+    assert_eq!(
+        note_of(tmp.path(), "MN-001").as_deref(),
+        Some("First note\n\n## M-002\nsecond para")
+    );
+    assert!(bucket_text(tmp.path(), "notes/M/0000.md").is_none());
+    assert!(bucket_text(tmp.path(), "notes/MN/0000.md").is_some());
+}
+
+#[test]
+fn archiving_keeps_the_note_in_its_bucket_and_show_still_reads_it() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    run_fr_ok(tmp.path(), &["note", "M-000", "done task note"]);
+    archive_everything(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let bucket_before = bucket_text(tmp.path(), "notes/M/0000.md").unwrap();
+
+    run_fr_ok(tmp.path(), &["clean"]);
+    let archive = fs::read_to_string(tmp.path().join("frame/archive/main.md")).unwrap();
+    assert!(
+        archive.contains("M-000") && !archive.contains("note:"),
+        "{archive}"
+    );
+    assert_eq!(
+        bucket_text(tmp.path(), "notes/M/0000.md").unwrap(),
+        bucket_before
+    );
+    assert_eq!(
+        note_of(tmp.path(), "M-000").as_deref(),
+        Some("done task note")
+    );
+}
+
+#[test]
+fn deleting_a_task_removes_its_note_and_logs_it() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    run_fr_ok(tmp.path(), &["delete", "S-002", "--yes"]);
+    assert!(bucket_text(tmp.path(), "notes/S/0000.md").is_none());
+    let log = run_fr_ok(tmp.path(), &["recovery"]);
+    assert!(log.contains("side note"), "{log}");
+}
+
+#[test]
+fn show_names_the_bucket_file() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    let out = run_fr_ok(tmp.path(), &["show", "M-001", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v.get("note_file").is_none(),
+        "inline layout names no bucket: {out}"
+    );
+
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let out = run_fr_ok(tmp.path(), &["show", "M-001", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["note_file"], "frame/notes/M/0000.md");
+    let human = run_fr_ok(tmp.path(), &["show", "M-001"]);
+    assert!(
+        human.contains("note file: frame/notes/M/0000.md"),
+        "{human}"
+    );
+    let out = run_fr_ok(tmp.path(), &["show", "M-002", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v.get("note_file").is_none(),
+        "a task with no note has no bucket: {out}"
+    );
+}
+
+#[test]
+fn layout_refuses_duplicate_ids_and_unbucketable_notes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    create_test_project(tmp.path());
+    write_track(
+        tmp.path(),
+        "side",
+        "# Side Track\n\n## Backlog\n\n- [ ] `S-001` one\n- [ ] `S-001` two\n- [ ] no id\n  - note: orphaned text\n\n## Done\n",
+    );
+    let before = frame_snapshot(tmp.path());
+    let (_o, err, ok) = run_fr(tmp.path(), &["layout", "notes", "external"]);
+    assert!(!ok);
+    assert!(err.contains("S-001 appears 2 times"), "{err}");
+    assert!(err.contains("has a note but no ID"), "{err}");
+    assert_eq!(
+        frame_snapshot(tmp.path()),
+        before,
+        "a refusal writes nothing"
+    );
+}
+
+#[test]
+fn layout_proceeds_past_note_size_findings() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    create_test_project(tmp.path());
+    let path = tmp.path().join("frame/project.toml");
+    let mut toml = fs::read_to_string(&path).unwrap();
+    toml.push_str("\n[limits]\nnote_soft_max_bytes = 20\n");
+    fs::write(&path, toml).unwrap();
+    write_track(
+        tmp.path(),
+        "side",
+        "# Side Track\n\n## Backlog\n\n- [ ] `S-001` one\n  - note: this note is far longer than twenty bytes\n\n## Done\n",
+    );
+    let (_o, check_err, check_ok) = run_fr(tmp.path(), &["check"]);
+    assert!(
+        !check_ok,
+        "the fixture must have a note-size finding: {check_err}"
+    );
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    assert!(bucket_text(tmp.path(), "notes/S/0000.md").is_some());
+}
+
+#[test]
+fn layout_refuses_uncommitted_changes_but_ignores_local_files() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    if repo_project(tmp.path()).is_none() {
+        return;
+    }
+    // Local-only files never block.
+    fs::write(tmp.path().join("frame/.state.json"), "{}").unwrap();
+    run_fr_ok(tmp.path(), &["layout", "notes", "external", "--dry-run"]);
+    // A real edit does.
+    run_fr_ok(tmp.path(), &["note", "M-001", "uncommitted"]);
+    let (_o, err, ok) = run_fr(tmp.path(), &["layout", "notes", "external"]);
+    assert!(!ok);
+    assert!(err.contains("uncommitted changes under frame/"), "{err}");
+    assert!(err.contains("tracks/main.md"), "{err}");
+}
+
+#[test]
+fn a_newer_format_refuses_every_write() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    create_test_project(tmp.path());
+    let path = tmp.path().join("frame/project.toml");
+    let toml = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("format = 99\n{toml}")).unwrap();
+    let before = frame_snapshot(tmp.path());
+    let (_o, err, ok) = run_fr(tmp.path(), &["add", "main", "x"]);
+    assert!(!ok);
+    assert!(err.contains("format 99"), "{err}");
+    assert_eq!(frame_snapshot(tmp.path()), before);
+    // Reads still work.
+    run_fr_ok(tmp.path(), &["list"]);
+}
+
+/// An interruption at any write of a conversion leaves the project in a state
+/// the next write command completes, with every note intact.
+#[test]
+fn an_interrupted_conversion_is_completed_by_the_next_command() {
+    for (target, fail) in [
+        ("notes/M/0000.md", "external"),
+        ("tracks/main.md", "external"),
+        ("project.toml", "external"),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        noted_project(tmp.path());
+        let (_o, _e, ok) = run_fr_env(
+            tmp.path(),
+            &["layout", "notes", fail],
+            &[("FRAME_FAIL_WRITE", target)],
+        );
+        assert!(!ok, "the injected failure at {target} must surface");
+        assert!(
+            tmp.path().join("frame/.inflight").exists(),
+            "marker after a cut at {target}"
+        );
+        // Any write command finishes the job.
+        run_fr_ok(tmp.path(), &["tag", "M-002", "add", "x"]);
+        assert!(!tmp.path().join("frame/.inflight").exists());
+        let toml = fs::read_to_string(tmp.path().join("frame/project.toml")).unwrap();
+        assert!(
+            toml.contains("layout = \"external\""),
+            "cut at {target}: {toml}"
+        );
+        assert_eq!(
+            note_of(tmp.path(), "M-001").as_deref(),
+            Some("First note\n\n## M-002\nsecond para"),
+            "cut at {target}"
+        );
+        assert_eq!(note_of(tmp.path(), "S-002").as_deref(), Some("side note"));
+        assert!(
+            !fs::read_to_string(tmp.path().join("frame/tracks/main.md"))
+                .unwrap()
+                .contains("note:")
+        );
+    }
+}
+
+/// A write that is cut between the bucket and the track file leaves an extra
+/// note at worst, never a missing one.
+#[test]
+fn an_interrupted_rekey_never_loses_a_note() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    noted_project(tmp.path());
+    run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    let (_o, _e, ok) = run_fr_env(
+        tmp.path(),
+        &["mv", "M-003.1", "--promote"],
+        &[("FRAME_FAIL_WRITE", "tracks/main.md")],
+    );
+    assert!(!ok);
+    // The task kept its old ID and its note is still readable.
+    assert_eq!(
+        note_of(tmp.path(), "M-003.1").as_deref(),
+        Some("subtask note")
+    );
+}

@@ -95,6 +95,7 @@ pub fn parse_track(source: &str) -> Track {
         description,
         nodes,
         eol: crate::parse::LineEnding::detect(source),
+        notes_base: None,
     }
 }
 

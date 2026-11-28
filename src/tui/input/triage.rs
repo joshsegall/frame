@@ -1168,6 +1168,8 @@ mod cross_track_dep_tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
         let project = crate::model::project::Project {
             root: dir.to_path_buf(),

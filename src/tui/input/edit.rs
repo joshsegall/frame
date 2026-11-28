@@ -1520,7 +1520,8 @@ pub(super) fn confirm_edit(app: &mut App) {
 
             // Load the new track into memory
             if let Ok(text) = std::fs::read_to_string(&track_path) {
-                let track = crate::parse::parse_track(&text);
+                let mut track = crate::parse::parse_track(&text);
+                crate::io::project_io::attach_track(&app.project.frame_dir, &mut track);
                 app.project.tracks.push((track_id.clone(), track));
             }
 

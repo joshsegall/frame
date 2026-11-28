@@ -1323,25 +1323,28 @@ fn archive_done_tasks(project: &mut Project, result: &mut CleanResult, mode: Cle
             let mut archive = if existing.is_empty() {
                 Archive::new(track_id)
             } else {
-                crate::parse::parse_archive(&existing)
+                let mut parsed = crate::parse::parse_archive(&existing);
+                crate::io::project_io::attach_archive(&project.frame_dir, &mut parsed);
+                parsed
             };
             archive
                 .tasks
                 .extend(fresh.iter().map(|task| (*task).clone()));
-            let new_content = crate::parse::serialize_archive(&archive);
 
             // A preview does not write, but it must still **name** the file.
             // The file list a run reports is the write ledger, and a write that
             // never happens records nothing — which is why `fr clean --dry-run`
             // used to say it would archive 163 tasks while listing only the
-            // tracks. `blocked_with` records the same bytes-differ case the real
-            // write below records on its way past, and writes nothing itself.
-            if mode.is_dry_run() {
-                let _ = crate::io::dryrun::blocked_with(&archive_path, new_content.as_bytes());
-            }
+            // tracks. The save goes through `atomic_write`, whose dry-run
+            // barrier records the bytes-differ case and writes nothing.
+            //
+            // Archive first, track after: in the external notes layout an
+            // interruption between the two leaves the note held by both files'
+            // tasks, never by neither.
+            let rel = format!("archive/{}.md", track_id);
             // Write archive — if this fails, leave tasks in place
-            else if crate::io::recovery::atomic_write(&archive_path, new_content.as_bytes())
-                .is_err()
+            if crate::io::project_io::save_archive(&project.frame_dir, &rel, &archive).is_err()
+                && !mode.is_dry_run()
             {
                 eprintln!(
                     "warning: could not write archive for {}, skipping",
@@ -1488,6 +1491,8 @@ mod tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         }
     }
 

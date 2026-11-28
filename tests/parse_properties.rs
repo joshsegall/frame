@@ -834,6 +834,7 @@ fn arb_track_model() -> impl Strategy<Value = Track> {
                 section(SectionKind::Done, done, true),
             ],
             eol,
+            notes_base: None,
         })
 }
 
@@ -861,6 +862,7 @@ fn arb_archive_model() -> impl Strategy<Value = Archive> {
             },
             tasks,
             eol,
+            notes_base: None,
         })
 }
 

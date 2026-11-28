@@ -59,6 +59,9 @@ pub struct Track {
     /// The line ending the file used, re-applied when it is written back.
     /// See [`crate::parse::LineEnding`].
     pub eol: crate::parse::LineEnding,
+    /// In the external notes layout, the bucket sections this track's tasks
+    /// had when it was loaded. See [`crate::model::notes::NotesBase`].
+    pub notes_base: Option<crate::model::notes::NotesBase>,
 }
 
 /// A section kind appearing more than once in one track.

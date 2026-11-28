@@ -7,6 +7,7 @@ pub mod git_setup;
 pub mod ids;
 pub mod import;
 pub mod inbox_ops;
+pub mod layout;
 pub mod merge_files;
 pub mod reconcile;
 pub mod recover;

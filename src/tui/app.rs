@@ -3111,7 +3111,8 @@ impl App {
         if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
             self.track_mtimes.insert(track_id.to_string(), mtime);
         }
-        let track = parse_track(&text);
+        let mut track = parse_track(&text);
+        project_io::attach_track(&self.project.frame_dir, &mut track);
         if self.project.tracks.iter().any(|(id, _)| id == track_id) {
             self.replace_track(track_id, track.clone());
         } else if !archived {
@@ -3337,7 +3338,19 @@ impl App {
         self.absorb_external_change(&SaveTarget::Track(track_id.to_string()), &path);
         let track =
             Self::find_track_in_project(&self.project, track_id).ok_or("track not found")?;
-        project_io::save_track(&self.project.frame_dir, &file, track)?;
+        let report = project_io::save_track_reporting(&self.project.frame_dir, &file, track)?;
+        // In the external notes layout the buckets now hold what this save
+        // decided; that is the ancestor the next save merges against.
+        if track.notes_base.is_some()
+            && let Some((_, t)) = self
+                .project
+                .tracks
+                .iter_mut()
+                .find(|(id, _)| id == track_id)
+        {
+            t.notes_base = Some(report.new_base.clone());
+        }
+        self.note_conflicts_from(&report);
         self.last_save_at = Some(Instant::now());
         // Record the new mtime so we know this is our write
         let path = self.project.frame_dir.join(&file);
@@ -3346,6 +3359,21 @@ impl App {
         }
         self.record_baseline(SaveTarget::Track(track_id.to_string()));
         Ok(())
+    }
+
+    /// Tell the user about notes a save could not write because another
+    /// process changed them first. The disk version was kept; ours is in the
+    /// recovery log.
+    fn note_conflicts_from(&mut self, report: &crate::io::notes::SaveReport) {
+        if report.conflicts.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = report.conflicts.iter().map(|c| c.id.as_str()).collect();
+        self.status_message = Some(format!(
+            "note changed elsewhere for {} — kept that version, yours is in the recovery log",
+            ids.join(", ")
+        ));
+        self.status_is_error = true;
     }
 
     /// Note what a file's content is now that memory and disk agree.
@@ -3844,7 +3872,9 @@ impl App {
             if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
                 self.track_mtimes.insert(id.clone(), mtime);
             }
-            self.project.tracks.push((id.clone(), parse_track(&text)));
+            let mut track = parse_track(&text);
+            project_io::attach_track(&self.project.frame_dir, &mut track);
+            self.project.tracks.push((id.clone(), track));
             self.baselines.insert(SaveTarget::Track(id.clone()), text);
         }
 
@@ -4315,8 +4345,16 @@ impl App {
             && let Some(base_text) = self.baselines.get(target).cloned()
             && let Some(ours) = Self::find_track_in_project(&self.project, track_id)
         {
-            let base = parse_track(&base_text);
-            let theirs = parse_track(text);
+            let mut base = parse_track(&base_text);
+            let mut theirs = parse_track(text);
+            // In the external notes layout neither file holds notes. The
+            // ancestor gets the notes this copy was loaded with and theirs gets
+            // what the buckets hold now, so the merge sees a note change as a
+            // change on the side that made it.
+            if let Some(notes_base) = &ours.notes_base {
+                crate::io::notes::attach_from_map(&mut base, &notes_base.notes);
+                project_io::attach_track(&self.project.frame_dir, &mut theirs);
+            }
             let result = crate::ops::reconcile::reconcile_track(&base, ours, &theirs);
 
             for conflict in &result.conflicts {
@@ -4338,7 +4376,9 @@ impl App {
 
             let took = result.took_theirs;
             let deleted = result.deleted;
-            self.replace_track(track_id, result.track);
+            let mut merged = result.track;
+            merged.notes_base = ours.notes_base.clone();
+            self.replace_track(track_id, merged);
             if took > 0 || deleted > 0 {
                 self.announce_merge(target, took + deleted);
             }
@@ -4509,7 +4549,8 @@ impl App {
                     continue;
                 }
 
-                let new_track = parse_track(&text);
+                let mut new_track = parse_track(&text);
+                project_io::attach_track(&self.project.frame_dir, &mut new_track);
 
                 // Check if the edited task was modified externally
                 if editing_track_id.as_deref() == Some(&track_id)
@@ -6288,6 +6329,8 @@ pub(crate) fn app_on_disk(dir: &std::path::Path) -> App {
         ui: UiConfig::default(),
         recovery: Default::default(),
         limits: Default::default(),
+        notes: Default::default(),
+        format: None,
     };
     let project = crate::model::project::Project {
         root: dir.to_path_buf(),
@@ -6638,6 +6681,8 @@ mod tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
         let project = Project {
             root: std::path::PathBuf::from("/tmp/test"),
@@ -6733,6 +6778,8 @@ mod tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
         let project = Project {
             root: std::path::PathBuf::from("/tmp/test"),
@@ -6821,6 +6868,8 @@ mod tests {
             ui: UiConfig::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
         let project = Project {
             root: std::path::PathBuf::from("/tmp/test"),

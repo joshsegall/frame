@@ -6,6 +6,7 @@ pub mod git;
 pub mod ids;
 pub mod inflight;
 pub mod lock;
+pub mod notes;
 pub mod project_io;
 pub mod recovery;
 pub mod registry;

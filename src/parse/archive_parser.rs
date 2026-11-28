@@ -34,6 +34,7 @@ pub fn parse_archive(source: &str) -> Archive {
         tasks,
         trailing: lines[next.min(lines.len())..].to_vec(),
         eol: LineEnding::detect(source),
+        notes_base: None,
     }
 }
 

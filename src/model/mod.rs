@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod config;
 pub mod inbox;
+pub mod notes;
 pub mod project;
 pub mod task;
 pub mod task_id;

@@ -1608,7 +1608,7 @@ pub(super) fn confirm_delete_task(app: &mut App, track_id: &str, task_id: &str) 
         Some(t) => t,
         None => return,
     };
-    let source_text = crate::parse::serialize_tasks(std::slice::from_ref(task), 0).join("\n");
+    let source_text = crate::io::notes::serialize_with_notes(task);
 
     // Perform deletion
     let track = match app.find_track_mut(track_id) {
@@ -1684,7 +1684,7 @@ pub(super) fn confirm_bulk_delete_tasks(app: &mut App, task_ids: &[(String, Stri
             Some(t) => t,
             None => continue,
         };
-        let source_text = crate::parse::serialize_tasks(std::slice::from_ref(task), 0).join("\n");
+        let source_text = crate::io::notes::serialize_with_notes(task);
 
         let track = match app.find_track_mut(track_id) {
             Some(t) => t,

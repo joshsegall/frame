@@ -565,10 +565,8 @@ fn dedupe_archived(frame_dir: &Path, task_id: &str, archives: &[String]) -> Resu
 
     for rel in archives {
         let path = frame_dir.join(rel);
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-
-        let mut archive = crate::parse::parse_archive(&content);
+        let mut archive = crate::io::project_io::read_archive(frame_dir, rel)
+            .ok_or_else(|| format!("could not read {}", path.display()))?;
 
         let mut removed = Vec::new();
         archive.tasks.retain(|task| {
@@ -606,8 +604,7 @@ fn dedupe_archived(frame_dir: &Path, task_id: &str, archives: &[String]) -> Resu
         // The header, anything below the last task, and the file's line ending
         // are the serializer's job now — this used to assemble the file by hand
         // and dropped the last two.
-        let out = crate::parse::serialize_archive(&archive);
-        crate::io::recovery::atomic_write(&path, out.as_bytes())
+        crate::io::project_io::save_archive(frame_dir, rel, &archive)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     }
 
@@ -640,9 +637,9 @@ fn apply_restore_archived_prefix(
         .frame_dir
         .join("archive")
         .join(format!("{track_id}.md"));
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let mut archive = crate::parse::parse_archive(&content);
+    let rel = format!("archive/{track_id}.md");
+    let mut archive = crate::io::project_io::read_archive(&project.frame_dir, &rel)
+        .ok_or_else(|| format!("could not read {}", path.display()))?;
 
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, track) in &project.tracks {
@@ -675,7 +672,7 @@ fn apply_restore_archived_prefix(
     if count == 0 {
         return Err(format!("no {from}- ids remain in archive/{track_id}.md"));
     }
-    crate::io::recovery::atomic_write(&path, crate::parse::serialize_archive(&archive).as_bytes())
+    crate::io::project_io::save_archive(&project.frame_dir, &rel, &archive)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(())
 }
@@ -1173,6 +1170,8 @@ mod tests {
                 ui: UiConfig::default(),
                 recovery: Default::default(),
                 limits: Default::default(),
+                notes: Default::default(),
+                format: None,
             },
             tracks: tracks
                 .into_iter()

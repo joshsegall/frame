@@ -89,7 +89,9 @@ pub fn new_track(
     config.tracks.push(track_config);
     config.ids.prefixes.insert(track_id.to_string(), prefix);
 
-    Ok(crate::parse::parse_track(&content))
+    let mut track = crate::parse::parse_track(&content);
+    crate::io::project_io::attach_track(frame_dir, &mut track);
+    Ok(track)
 }
 
 /// Whether a track accepts new tasks.
@@ -701,13 +703,13 @@ pub fn rename_archive_prefix(
     if !archive_path.exists() {
         return Ok(0);
     }
-    let content = fs::read_to_string(&archive_path).map_err(ProjectError::IoError)?;
-    let mut archive = crate::parse::parse_archive(&content);
+    let rel = format!("archive/{}.md", track_id);
+    let mut archive = crate::io::project_io::read_archive(frame_dir, &rel).ok_or_else(|| {
+        ProjectError::IoError(std::io::Error::other(format!("could not read {rel}")))
+    })?;
     let count = rename_task_ids(&mut archive.tasks, old_prefix, new_prefix);
     if count > 0 {
-        let serialized = crate::parse::serialize_archive(&archive);
-        crate::io::recovery::atomic_write(&archive_path, serialized.as_bytes())
-            .map_err(ProjectError::IoError)?;
+        crate::io::project_io::save_archive(frame_dir, &rel, &archive)?;
     }
     Ok(count)
 }
@@ -1348,6 +1350,8 @@ file = "tracks/old.md"
             ui: Default::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
 
         let mut tracks = vec![
@@ -1428,6 +1432,8 @@ file = "tracks/old.md"
             ui: Default::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
 
         let mut tracks = vec![
@@ -1511,6 +1517,8 @@ file = "tracks/old.md"
             ui: Default::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         };
 
         let track_content = "# A\n\n## Backlog\n\n## Done\n";

@@ -60,6 +60,8 @@ pub fn minimal_project() -> Project {
             ui: Default::default(),
             recovery: Default::default(),
             limits: Default::default(),
+            notes: Default::default(),
+            format: None,
         },
         tracks: vec![],
         inbox: None,

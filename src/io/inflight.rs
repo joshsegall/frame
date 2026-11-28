@@ -115,6 +115,18 @@ pub enum Operation {
         sources: Vec<String>,
         target: String,
     },
+    /// The project converting to a notes layout (`fr layout notes`).
+    ///
+    /// Completed by running the conversion again: it gathers every note from
+    /// wherever it is and writes the target, so any intermediate state leads
+    /// to the same result.
+    NotesLayout {
+        /// `inline` or `external`.
+        layout: String,
+        /// The bucket width, for `external`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+    },
     /// An inbox item promoted to a task and removed from the inbox.
     Triage {
         /// 1-based, as `fr inbox` and `fr triage` report it.
@@ -134,6 +146,7 @@ impl Operation {
             Operation::TrackRename { .. } => "track rename --id",
             Operation::ActorMerge { .. } => "actor merge",
             Operation::Triage { .. } => "triage",
+            Operation::NotesLayout { .. } => "layout notes",
         }
     }
 }

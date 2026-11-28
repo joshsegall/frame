@@ -35,6 +35,12 @@ pub struct TaskJson {
     /// nothing new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<ArchivedIn>,
+    /// The bucket file holding this task's note, in the external notes layout:
+    /// `frame/notes/BAC/b-0200.md`. Absent for a task with no note and in the
+    /// inline layout, where the note is in the task's own file. Set on the shown
+    /// task alone, like `archived`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_file: Option<String>,
     /// An unresolved merge conflict left by `fr merge`. Present only while the
     /// task still carries one, so a consumer can gate on it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,6 +470,7 @@ pub fn task_to_json(task: &Task) -> TaskJson {
         resolved,
         conflict,
         archived: None,
+        note_file: None,
         subtasks: task.subtasks.iter().map(task_to_json).collect(),
         ancestors: Vec::new(),
     }

@@ -35,6 +35,9 @@ pub struct Archive {
     /// The line ending the file used, re-applied when it is written back.
     /// See [`crate::parse::LineEnding`].
     pub eol: LineEnding,
+    /// In the external notes layout, the bucket sections this archive's tasks
+    /// had when it was loaded. See [`crate::model::notes::NotesBase`].
+    pub notes_base: Option<crate::model::notes::NotesBase>,
 }
 
 impl Archive {
@@ -46,6 +49,7 @@ impl Archive {
             tasks: Vec::new(),
             trailing: Vec::new(),
             eol: LineEnding::default(),
+            notes_base: None,
         }
     }
 }

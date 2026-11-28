@@ -15,6 +15,10 @@ All notable changes to frame will be documented in this file.
 
 ### Added
 
+- **External notes: a project can keep task notes out of its track and archive files.** `fr layout notes external` moves every note into bucket files under `frame/notes/<PREFIX>/`, one file per 50 top-level task numbers (`--width N` to choose), so a track file holds the ordered task list and nothing else. On a project the size of Lace that takes `tracks/backend.md` from 2.3 MB to about 200 KB, and no bucket passes 300 KB. Every command, the TUI and search behave as before: a note follows its task through a move, promote, prefix rename or `fr actor merge`, and `fr note` writes only the task's bucket. `fr show` names the bucket file (`note_file` in `--json`). `fr layout notes inline` converts back, byte for byte for a project in canonical form, and running `external --width N` on an external project rebuckets it. The command converts the whole project at once and refuses while `frame/` has uncommitted changes, so the result is one commit to keep or revert; an interrupted conversion is finished by the next write command. Projects that do not convert are unchanged. See `doc/format.md`, "External notes".
+
+- **`format` in `project.toml`.** A project converted to external notes declares `format = 2`, and a binary that sees a format newer than it understands refuses to write to the project. Reads still work.
+
 - **The TUI opens archived tasks, read-only.** `Enter` on an archive result in project search (`S`), and `J` with the ID of a task that is only in an archive, open it in the detail layout with a breadcrumb naming the archive file. Only reading is bound; edit and state keys say the task is read-only, and `Esc` returns to where it was opened from.
 
 - **`fr clean` names the files it changed.** It closes with the list and says what it is:
