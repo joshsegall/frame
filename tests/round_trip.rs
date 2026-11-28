@@ -493,3 +493,87 @@ fn touching_one_task_orders_only_that_task() {
         );
     }
 }
+
+// --- External notes ---
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn bucket_round_trip(source: &str) -> String {
+    let b = frame::parse::parse_bucket(source);
+    let pairs: Vec<(String, String)> = b
+        .sections
+        .iter()
+        .map(|s| (s.id.clone(), s.body.clone()))
+        .collect();
+    frame::parse::serialize_bucket(&pairs, b.eol).unwrap()
+}
+
+/// A bucket with code fences, headings at every escape depth inside notes,
+/// subtask notes (one minted by another actor) and a note beginning with a
+/// blank line.
+#[test]
+fn round_trip_note_bucket() {
+    let source = fixture("notes_bucket.md");
+    assert_eq!(bucket_round_trip(&source), source);
+    let b = frame::parse::parse_bucket(&source);
+    assert_eq!(b.sections.len(), 5);
+    assert!(
+        b.sections[2]
+            .body
+            .starts_with("Has its own headings:\n\n## EFF-001\n\\## EFF-002\n")
+    );
+    assert!(b.sections[2].body.contains("```rust\n## EFF-004\n"));
+    assert_eq!(b.sections[3].body, "\nBegins with a blank line.");
+}
+
+/// The same bucket with CRLF line endings keeps them.
+#[test]
+fn round_trip_note_bucket_crlf() {
+    let source = fixture("notes_bucket.md").replace('\n', "\r\n");
+    assert_eq!(bucket_round_trip(&source), source);
+}
+
+/// A track and its bucket in an external project load with notes attached
+/// and save back byte for byte.
+#[test]
+fn round_trip_external_track_and_bucket() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let frame_dir = tmp.path().join("frame");
+    fs::create_dir_all(frame_dir.join("tracks")).unwrap();
+    fs::create_dir_all(frame_dir.join("notes/EFF")).unwrap();
+    fs::write(
+        frame_dir.join("project.toml"),
+        "format = 2\n\n[project]\nname = \"x\"\n\n[[tracks]]\nid = \"effects\"\nname = \"Effects\"\nstate = \"active\"\nfile = \"tracks/effects.md\"\n\n[ids.prefixes]\neffects = \"EFF\"\n\n[notes]\nlayout = \"external\"\nbucket_width = 50\n",
+    )
+    .unwrap();
+    let track = fixture("notes_track.md");
+    let bucket =
+        fixture("notes_bucket.md").replace("\n## EFF-b10.c2\n\nAnother actor's subtask.\n", "\n");
+    fs::write(frame_dir.join("tracks/effects.md"), &track).unwrap();
+    fs::write(frame_dir.join("notes/EFF/0000.md"), &bucket).unwrap();
+
+    let project = frame::io::project_io::load_project(tmp.path()).unwrap();
+    let (_, t) = &project.tracks[0];
+    let first = &t.backlog()[0];
+    assert!(
+        first
+            .metadata
+            .contains(&frame::model::Metadata::Note("Plain note.".into()))
+    );
+    frame::io::project_io::save_track(&frame_dir, "tracks/effects.md", t).unwrap();
+    assert_eq!(
+        fs::read_to_string(frame_dir.join("tracks/effects.md")).unwrap(),
+        track
+    );
+    assert_eq!(
+        fs::read_to_string(frame_dir.join("notes/EFF/0000.md")).unwrap(),
+        bucket
+    );
+}

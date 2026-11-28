@@ -412,4 +412,89 @@ proptest! {
             );
         }
     }
+
+    /// The same property for a note bucket, merged section by section. On a
+    /// conflict, ours is what the file keeps and theirs is what the conflict
+    /// carries to the recovery log, so neither side's text is lost there either.
+    #[test]
+    fn p10_a_bucket_merge_drops_no_addition(
+        our_edits in prop::collection::vec((0usize..4, 0u8..4, 0u32..100), 0..4),
+        their_edits in prop::collection::vec((0usize..4, 0u8..4, 0u32..100), 0..4),
+    ) {
+        use frame::parse::bucket::{parse_bucket, serialize_bucket};
+        use frame::parse::LineEnding;
+        let base_notes: Vec<(String, String)> = vec![
+            ("BAC-1".into(), "first line\nsecond line\nthird line".into()),
+            ("BAC-2".into(), "only line".into()),
+            ("BAC-2.1".into(), "a subtask's note\n\n## BAC-9\nkept".into()),
+            ("BAC-7".into(), "seventh".into()),
+        ];
+        let base = serialize_bucket(&base_notes, LineEnding::Lf).unwrap();
+        let build = |side: char, edits: &[(usize, u8, u32)]| {
+            let mut notes = base_notes.clone();
+            for (i, kind, n) in edits {
+                let i = i % notes.len().max(1);
+                match kind {
+                    // Append at the tail.
+                    0 if !notes.is_empty() => notes[i].1.push_str(&format!("\nappended by {side}{n}")),
+                    // Rewrite the first line.
+                    1 if !notes.is_empty() => {
+                        let rest: Vec<&str> = notes[i].1.lines().skip(1).collect();
+                        let mut body = format!("rewritten by {side}{n}");
+                        for r in rest {
+                            body.push('\n');
+                            body.push_str(r);
+                        }
+                        notes[i].1 = body;
+                    }
+                    // A new task's note.
+                    2 => notes.push((format!("BAC-{side_n}", side_n = 100 + n + if side == 'o' { 0 } else { 200 }), format!("new from {side}{n}"))),
+                    // A removal.
+                    _ if !notes.is_empty() => {
+                        notes.remove(i);
+                    }
+                    _ => {}
+                }
+            }
+            notes.sort();
+            notes.dedup_by(|a, b| a.0 == b.0);
+            serialize_bucket(&notes, LineEnding::Lf).unwrap_or_default()
+        };
+        let ours = build('o', &our_edits);
+        let theirs = build('t', &their_edits);
+
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        prop_assert!(!audit_fired(&report), "the merge's own audit fired:\n{merged}");
+        // Always canonical, conflict or not, and never a marker.
+        prop_assert!(!merged.contains("<<<<<<<"));
+        if !merged.is_empty() {
+            let b = parse_bucket(&merged);
+            let pairs: Vec<(String, String)> =
+                b.sections.iter().map(|s| (s.id.clone(), s.body.clone())).collect();
+            prop_assert_eq!(serialize_bucket(&pairs, b.eol).unwrap_or_default(), merged.clone());
+        }
+
+        if report.is_clean() {
+            for (label, side, other) in [("theirs", &theirs, &ours), ("ours", &ours, &theirs)] {
+                let lost = dropped_additions(&base, side, other, &merged);
+                prop_assert!(
+                    lost.is_empty(),
+                    "{label} additions vanished with no conflict: {lost:?}\n--- merged ---\n{merged}"
+                );
+            }
+        } else {
+            // Every line of theirs that did not make it is carried by a conflict.
+            let carried: HashSet<String> = report
+                .conflicts
+                .iter()
+                .flat_map(|c| c.theirs.iter().map(|l| l.trim().to_string()))
+                .collect();
+            for line in dropped_additions(&base, &theirs, &ours, &merged) {
+                prop_assert!(
+                    carried.contains(line.trim()),
+                    "their line {line:?} is neither merged nor in a conflict\n--- merged ---\n{merged}"
+                );
+            }
+        }
+    }
 }

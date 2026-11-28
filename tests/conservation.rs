@@ -758,100 +758,223 @@ fn assert_settled(frame_dir: &Path, step: usize, op: &Op) -> Result<(), TestCase
     }
 }
 
+/// P7 itself, under one notes layout. A parameter rather than a generated
+/// value: the layout must not touch the generator, or every recorded seed would
+/// stop reaching the case its comment names (see CLAUDE.md).
+fn run_p7(ops: &[Op], external: bool) -> Result<(), TestCaseError> {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+    build_project(root);
+    if external {
+        convert_to_external(root);
+    }
+    let frame_dir = root.join("frame");
+
+    let (mut titles, mut ids) = present(&frame_dir);
+    let mut expected_unowned: Vec<&str> = UNOWNED_LINES.to_vec();
+
+    for (step, op) in ops.iter().enumerate() {
+        // Read before the operation runs: claim 5 is about what this one
+        // step did to references that worked going into it, so a run-wide
+        // baseline would miss every dep a earlier step created.
+        let before_pairs = resolved_dep_pairs(&frame_dir);
+        let before_notes = tree_checks::notes_by_title(root);
+
+        let mut project = project_io::load_project(root).expect("project loads");
+        let licensed = apply_op(&mut project, op, step);
+
+        for t in &licensed.titles {
+            titles.remove(t);
+        }
+        for i in &licensed.ids {
+            ids.remove(i);
+        }
+
+        let (now_titles, now_ids) = present(&frame_dir);
+
+        let lost_titles: Vec<_> = titles.difference(&now_titles).cloned().collect();
+        prop_assert!(
+            lost_titles.is_empty(),
+            "step {step} ({op:?}) lost titles: {lost_titles:?}"
+        );
+
+        let lost_ids: Vec<_> = ids.difference(&now_ids).cloned().collect();
+        prop_assert!(
+            lost_ids.is_empty(),
+            "step {step} ({op:?}) lost ids: {lost_ids:?}"
+        );
+
+        let text = all_text(&frame_dir);
+        if matches!(op, Op::SetNote { .. }) {
+            // A note's extent is set by indentation, so unowned content
+            // indented under a task becomes part of that task's note the
+            // moment one exists — and replacing the note replaces it.
+            //
+            // That is licensed, not a loss: the content renders inside the
+            // note, on the task the user named, and they are replacing what
+            // they can see. It is the *cross-task* version that was the bug
+            // (F12) — content absorbed into a neighbour's note, deleted by
+            // an edit to a task it never belonged to — and
+            // `deep_content_survives_a_section_move` pins that separately.
+            //
+            // So re-baseline rather than assert, and anything consumed here
+            // stops being expected for the rest of the run.
+            expected_unowned.retain(|line| text.contains(line));
+        } else {
+            for line in &expected_unowned {
+                prop_assert!(
+                    text.contains(line),
+                    "step {step} ({op:?}) dropped a line frame does not own: {line:?}"
+                );
+            }
+        }
+
+        // Claim 5. A pair may go only when one of its ends was licensed
+        // to go: `Delete` takes a task and every reference to it, and
+        // `EditTitle` retires the name this claim identifies a task by.
+        let broken: Vec<_> = before_pairs
+            .difference(&resolved_dep_pairs(&frame_dir))
+            .filter(|(from, to)| !licensed.titles.contains(from) && !licensed.titles.contains(to))
+            .cloned()
+            .collect();
+        prop_assert!(
+            broken.is_empty(),
+            "step {step} ({op:?}) broke these dependencies (dependent, dependency): {broken:?}"
+        );
+
+        assert_settled(&frame_dir, step, op)?;
+
+        // Claim 6: notes. Every note still reads back on its task, wherever
+        // the layout keeps it — unchanged, or extended by `--fix` closing a
+        // fence. A step that sets a note replaces one by design (and may
+        // absorb unowned content, as claim 3 explains), so it re-baselines.
+        if !matches!(op, Op::SetNote { .. }) {
+            let after_notes = tree_checks::notes_by_title(root);
+            for (title, note) in &before_notes {
+                if licensed.titles.contains(title) {
+                    continue;
+                }
+                let now = after_notes.get(title);
+                prop_assert!(
+                    now.is_some_and(|n| n.starts_with(note.as_str())),
+                    "step {step} ({op:?}) lost or changed the note on {title:?}: \
+                     {note:?} → {now:?}"
+                );
+            }
+        }
+        // And no section outlives its task.
+        let orphans = tree_checks::orphan_sections(&frame_dir);
+        prop_assert!(
+            orphans.is_empty(),
+            "step {step} ({op:?}) left bucket sections with no task: {orphans:?}"
+        );
+
+        // Anything the operation added joins the set that must survive from
+        // here on, so a later step cannot quietly drop it either.
+        titles = now_titles;
+        ids = now_ids;
+    }
+    Ok(())
+}
+
+/// Convert a freshly built fixture to the external layout, as
+/// `fr layout notes external` would.
+fn convert_to_external(root: &Path) {
+    frame::ops::layout::convert(
+        &root.join("frame"),
+        frame::model::config::NotesSettings::External { width: 50 },
+        false,
+        u64::MAX,
+    )
+    .expect("the fixture converts");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
     /// The capstone: a random sequence of real operations conserves every title,
-    /// every ID, and every line frame does not own — and settles each file it
-    /// writes.
+    /// every ID, every note and every line frame does not own — and settles
+    /// each file it writes.
     #[test]
     fn p7_an_operation_sequence_conserves_content(ops in prop::collection::vec(arb_op(), 1..9)) {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        build_project(root);
-        let frame_dir = root.join("frame");
-
-        let (mut titles, mut ids) = present(&frame_dir);
-        let mut expected_unowned: Vec<&str> = UNOWNED_LINES.to_vec();
-
-        for (step, op) in ops.iter().enumerate() {
-            // Read before the operation runs: claim 5 is about what this one
-            // step did to references that worked going into it, so a run-wide
-            // baseline would miss every dep a earlier step created.
-            let before_pairs = resolved_dep_pairs(&frame_dir);
-
-            let mut project = project_io::load_project(root).expect("project loads");
-            let licensed = apply_op(&mut project, op, step);
-
-            for t in &licensed.titles {
-                titles.remove(t);
-            }
-            for i in &licensed.ids {
-                ids.remove(i);
-            }
-
-            let (now_titles, now_ids) = present(&frame_dir);
-
-            let lost_titles: Vec<_> = titles.difference(&now_titles).cloned().collect();
-            prop_assert!(
-                lost_titles.is_empty(),
-                "step {step} ({op:?}) lost titles: {lost_titles:?}"
-            );
-
-            let lost_ids: Vec<_> = ids.difference(&now_ids).cloned().collect();
-            prop_assert!(
-                lost_ids.is_empty(),
-                "step {step} ({op:?}) lost ids: {lost_ids:?}"
-            );
-
-            let text = all_text(&frame_dir);
-            if matches!(op, Op::SetNote { .. }) {
-                // A note's extent is set by indentation, so unowned content
-                // indented under a task becomes part of that task's note the
-                // moment one exists — and replacing the note replaces it.
-                //
-                // That is licensed, not a loss: the content renders inside the
-                // note, on the task the user named, and they are replacing what
-                // they can see. It is the *cross-task* version that was the bug
-                // (F12) — content absorbed into a neighbour's note, deleted by
-                // an edit to a task it never belonged to — and
-                // `deep_content_survives_a_section_move` pins that separately.
-                //
-                // So re-baseline rather than assert, and anything consumed here
-                // stops being expected for the rest of the run.
-                expected_unowned.retain(|line| text.contains(line));
-            } else {
-                for line in &expected_unowned {
-                    prop_assert!(
-                        text.contains(line),
-                        "step {step} ({op:?}) dropped a line frame does not own: {line:?}"
-                    );
-                }
-            }
-
-            // Claim 5. A pair may go only when one of its ends was licensed
-            // to go: `Delete` takes a task and every reference to it, and
-            // `EditTitle` retires the name this claim identifies a task by.
-            let broken: Vec<_> = before_pairs
-                .difference(&resolved_dep_pairs(&frame_dir))
-                .filter(|(from, to)| {
-                    !licensed.titles.contains(from) && !licensed.titles.contains(to)
-                })
-                .cloned()
-                .collect();
-            prop_assert!(
-                broken.is_empty(),
-                "step {step} ({op:?}) broke these dependencies (dependent, dependency): {broken:?}"
-            );
-
-            assert_settled(&frame_dir, step, op)?;
-
-            // Anything the operation added joins the set that must survive from
-            // here on, so a later step cannot quietly drop it either.
-            titles = now_titles;
-            ids = now_ids;
-        }
+        run_p7(&ops, false)?;
     }
+
+    /// The same, in the external notes layout: buckets are part of what must
+    /// settle, and a note must follow its task through every re-key.
+    #[test]
+    fn p7_an_operation_sequence_conserves_content_with_external_notes(
+        ops in prop::collection::vec(arb_op(), 1..9)
+    ) {
+        run_p7(&ops, true)?;
+    }
+
+    /// The two layouts differ only in where note bytes live. The same
+    /// sequence on an inline and an external copy loads to the same project,
+    /// and converting the inline result gives the external one byte for byte —
+    /// which catches any path that re-keys a task without moving its note.
+    #[test]
+    fn layouts_are_equivalent_under_any_operation_sequence(
+        ops in prop::collection::vec(arb_op(), 1..9)
+    ) {
+        let inline = tempfile::TempDir::new().unwrap();
+        let external = tempfile::TempDir::new().unwrap();
+        for root in [inline.path(), external.path()] {
+            build_project(root);
+            // The one shape where the layouts legitimately part: a stray line
+            // indented under a task. Inline, it becomes part of that task's
+            // note the moment the task gets one — which P7 licenses — because a
+            // note block extends by indentation. External, there is no block
+            // in the track file to extend, so it stays a stray line. Damaged
+            // input only; everything else must match.
+            let path = root.join("frame/tracks/alpha.md");
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("      content indented past its metadata\n", "");
+            std::fs::write(&path, text).unwrap();
+        }
+        convert_to_external(external.path());
+        for (step, op) in ops.iter().enumerate() {
+            for root in [inline.path(), external.path()] {
+                let mut project = project_io::load_project(root).expect("project loads");
+                apply_op(&mut project, op, step);
+            }
+            let a = project_io::load_project(inline.path()).unwrap();
+            let b = project_io::load_project(external.path()).unwrap();
+            for ((ia, ta), (ib, tb)) in a.tracks.iter().zip(b.tracks.iter()) {
+                prop_assert_eq!(ia, ib);
+                prop_assert_eq!(tasks_of(ta), tasks_of(tb), "step {} ({:?}), track {}", step, op, ia);
+            }
+            let la = project_io::archived_task_lists(&inline.path().join("frame"));
+            let lb = project_io::archived_task_lists(&external.path().join("frame"));
+            prop_assert_eq!(la.len(), lb.len());
+            for (x, y) in la.iter().zip(lb.iter()) {
+                prop_assert_eq!(&x.tasks, &y.tasks, "step {} ({:?}), {}", step, op, x.file);
+            }
+        }
+        convert_to_external(inline.path());
+        prop_assert_eq!(snapshot(inline.path()), snapshot(external.path()));
+        // project.toml is compared as data: the conversion inserts its keys
+        // with toml_edit, and where a blank line falls is not a note byte.
+        let config = |root: &Path| -> toml::Value {
+            toml::from_str(&std::fs::read_to_string(root.join("frame/project.toml")).unwrap())
+                .unwrap()
+        };
+        prop_assert_eq!(config(inline.path()), config(external.path()));
+    }
+}
+
+/// Every markdown file under `frame/`, by relative path.
+fn snapshot(root: &Path) -> std::collections::BTreeMap<String, String> {
+    tree_checks::all_markdown(&root.join("frame"))
+        .into_iter()
+        .map(|(p, t)| {
+            (
+                p.strip_prefix(root).unwrap().to_string_lossy().to_string(),
+                t,
+            )
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

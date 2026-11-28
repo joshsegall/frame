@@ -241,6 +241,51 @@ pub fn fixture() -> tempfile::TempDir {
     tmp
 }
 
+/// [`fixture`], converted to the external notes layout as
+/// `fr layout notes external` would leave it.
+///
+/// With notes on a top-level task, a subtask and a task in the other track —
+/// added here and not to [`fixture`], whose shape the inline suites' recorded
+/// cases depend on — so moves, reparents and deletes have notes to carry.
+pub fn fixture_external() -> tempfile::TempDir {
+    let tmp = fixture();
+    let mut project = frame::io::project_io::load_project(tmp.path()).expect("project loads");
+    for (track_id, task_id, text) in [
+        ("main", "M-001", "a note on the first task"),
+        (
+            "main",
+            "M-003.1",
+            "a subtask's note\n\n## M-002\nwith a heading-shaped line",
+        ),
+        ("side", "S-001", "a note in the other track"),
+    ] {
+        let file = project
+            .config
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(|t| t.file.clone())
+            .expect("track in config");
+        let track = project
+            .tracks
+            .iter_mut()
+            .find(|(id, _)| id == track_id)
+            .map(|(_, t)| t)
+            .expect("track loaded");
+        frame::ops::task_ops::set_note(track, task_id, text.to_string(), Default::default())
+            .expect("set note");
+        frame::io::project_io::save_track(&project.frame_dir, &file, track).expect("save");
+    }
+    frame::ops::layout::convert(
+        &tmp.path().join("frame"),
+        frame::model::config::NotesSettings::External { width: 50 },
+        false,
+        u64::MAX,
+    )
+    .expect("the fixture converts");
+    tmp
+}
+
 // ---------------------------------------------------------------------------
 // The tree under comparison
 // ---------------------------------------------------------------------------

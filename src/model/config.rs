@@ -792,3 +792,30 @@ mod tests {
         assert_eq!(config.recovery.max_size.bytes(), 5 * K * K);
     }
 }
+
+#[cfg(test)]
+mod notes_config_tests {
+    use super::*;
+
+    /// `format` is a root key declared after every table; a struct dump must
+    /// still produce TOML that reads back the same.
+    #[test]
+    fn a_struct_dump_keeps_the_notes_settings() {
+        let text = "[project]\nname = \"x\"\n\n[notes]\nlayout = \"external\"\nbucket_width = 25\n";
+        let mut config: ProjectConfig = toml::from_str(&format!("format = 2\n{text}")).unwrap();
+        config.ids.prefixes.insert("a".into(), "A".into());
+        let dumped = toml::to_string_pretty(&config).unwrap();
+        let back: ProjectConfig = toml::from_str(&dumped).unwrap();
+        assert_eq!(back.format, Some(2), "{dumped}");
+        assert_eq!(
+            back.notes.effective(),
+            NotesSettings::External { width: 25 }
+        );
+        let inline: ProjectConfig = toml::from_str(text.split("[notes]").next().unwrap()).unwrap();
+        let dumped = toml::to_string_pretty(&inline).unwrap();
+        assert!(
+            !dumped.contains("notes") && !dumped.contains("format"),
+            "{dumped}"
+        );
+    }
+}

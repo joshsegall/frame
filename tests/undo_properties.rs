@@ -97,7 +97,10 @@ use frame::tui::app::{App, Mode};
 #[path = "support/tui_steps.rs"]
 mod tui_steps;
 
-use tui_steps::{apply_step, arb_step, fixture, flush_and_save, frame_tree, press_char, tree_diff};
+use tui_steps::{
+    apply_step, arb_step, fixture, fixture_external, flush_and_save, frame_tree, press_char,
+    tree_diff,
+};
 
 /// Press undo until the stack is empty. The cap is a guard against an operation
 /// that puts itself back — `SyncMarker` does exactly that by design.
@@ -123,6 +126,83 @@ fn redo_all(app: &mut App) -> usize {
 // The property
 // ---------------------------------------------------------------------------
 
+/// P9 under one notes layout — a parameter, not a generated value, so the
+/// generator and every recorded seed stay as they were (see CLAUDE.md).
+fn run_p9(steps: &[tui_steps::Step], external: bool) -> Result<(), TestCaseError> {
+    let tmp = if external {
+        fixture_external()
+    } else {
+        fixture()
+    };
+    let root = tmp.path();
+
+    let start = frame_tree(root);
+
+    let project = frame::io::project_io::load_project(root).expect("project loads");
+    let mut app = App::new(project);
+
+    for step in steps {
+        let before_tree = frame_tree(root);
+        let before_depth = app.undo_stack.undo_depth();
+        apply_step(&mut app, step);
+        prop_assert!(
+            app.mode == Mode::Navigate,
+            "step {step:?} left the app in {:?}",
+            app.mode
+        );
+        // The premise the rest of the property rests on: a keystroke that
+        // wrote to the project recorded something to undo it with. Without
+        // this, an operation that records nothing is *invisible* below —
+        // undo-all skips it, and the tree it left behind is the tree
+        // undo-all is compared against. `c` (toggle `#cc`) was exactly
+        // that: it wrote the file and pushed nothing.
+        prop_assert!(
+            frame_tree(root) == before_tree || app.undo_stack.undo_depth() > before_depth,
+            "step {step:?} changed the project but recorded no undo entry"
+        );
+    }
+    flush_and_save(&mut app);
+
+    // Vacuity guard. A run that recorded nothing proves nothing: both
+    // comparisons below would pass on a project no keystroke ever touched.
+    //
+    // Discarded rather than failed, because such a run is legitimate — `x`
+    // on a task that is already done is a no-op, and so is a step whose
+    // target the track view will not put a cursor on. What must not happen
+    // is a run being *counted* as evidence when it is not, which is why the
+    // per-step check above is an assertion and this one is not.
+    prop_assume!(!app.undo_stack.is_empty());
+
+    let end = frame_tree(root);
+
+    undo_all(&mut app);
+    // Undo cancels the pending move that goes with the operation it is
+    // undoing, so nothing should be left waiting. Something left here would
+    // execute later and re-dirty a project the user believes is restored.
+    let pending = flush_and_save(&mut app);
+    prop_assert!(
+        pending.is_empty(),
+        "undo left pending section moves in {pending:?}"
+    );
+    let undone = frame_tree(root);
+
+    redo_all(&mut app);
+    flush_and_save(&mut app);
+    let redone = frame_tree(root);
+
+    if let Some(diff) = tree_diff(&start, &undone) {
+        return Err(TestCaseError::fail(format!(
+            "undo-all did not restore the project.\n{diff}\nsteps: {steps:?}"
+        )));
+    }
+    if let Some(diff) = tree_diff(&end, &redone) {
+        return Err(TestCaseError::fail(format!(
+            "redo-all did not restore the result.\n{diff}\nsteps: {steps:?}"
+        )));
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
@@ -132,74 +212,16 @@ proptest! {
     fn p9_undo_all_restores_and_redo_all_reapplies(
         steps in prop::collection::vec(arb_step(), 1..9)
     ) {
-        let tmp = fixture();
-        let root = tmp.path();
+        run_p9(&steps, false)?;
+    }
 
-        let start = frame_tree(root);
-
-        let project = frame::io::project_io::load_project(root).expect("project loads");
-        let mut app = App::new(project);
-
-        for step in &steps {
-            let before_tree = frame_tree(root);
-            let before_depth = app.undo_stack.undo_depth();
-            apply_step(&mut app, step);
-            prop_assert!(
-                app.mode == Mode::Navigate,
-                "step {step:?} left the app in {:?}",
-                app.mode
-            );
-            // The premise the rest of the property rests on: a keystroke that
-            // wrote to the project recorded something to undo it with. Without
-            // this, an operation that records nothing is *invisible* below —
-            // undo-all skips it, and the tree it left behind is the tree
-            // undo-all is compared against. `c` (toggle `#cc`) was exactly
-            // that: it wrote the file and pushed nothing.
-            prop_assert!(
-                frame_tree(root) == before_tree
-                    || app.undo_stack.undo_depth() > before_depth,
-                "step {step:?} changed the project but recorded no undo entry"
-            );
-        }
-        flush_and_save(&mut app);
-
-        // Vacuity guard. A run that recorded nothing proves nothing: both
-        // comparisons below would pass on a project no keystroke ever touched.
-        //
-        // Discarded rather than failed, because such a run is legitimate — `x`
-        // on a task that is already done is a no-op, and so is a step whose
-        // target the track view will not put a cursor on. What must not happen
-        // is a run being *counted* as evidence when it is not, which is why the
-        // per-step check above is an assertion and this one is not.
-        prop_assume!(!app.undo_stack.is_empty());
-
-        let end = frame_tree(root);
-
-        undo_all(&mut app);
-        // Undo cancels the pending move that goes with the operation it is
-        // undoing, so nothing should be left waiting. Something left here would
-        // execute later and re-dirty a project the user believes is restored.
-        let pending = flush_and_save(&mut app);
-        prop_assert!(
-            pending.is_empty(),
-            "undo left pending section moves in {pending:?}"
-        );
-        let undone = frame_tree(root);
-
-        redo_all(&mut app);
-        flush_and_save(&mut app);
-        let redone = frame_tree(root);
-
-        if let Some(diff) = tree_diff(&start, &undone) {
-            return Err(TestCaseError::fail(format!(
-                "undo-all did not restore the project.\n{diff}\nsteps: {steps:?}"
-            )));
-        }
-        if let Some(diff) = tree_diff(&end, &redone) {
-            return Err(TestCaseError::fail(format!(
-                "redo-all did not restore the result.\n{diff}\nsteps: {steps:?}"
-            )));
-        }
+    /// The same in the external notes layout: buckets are restored byte for
+    /// byte along with the tracks.
+    #[test]
+    fn p9_undo_all_restores_and_redo_all_reapplies_with_external_notes(
+        steps in prop::collection::vec(arb_step(), 1..9)
+    ) {
+        run_p9(&steps, true)?;
     }
 }
 

@@ -1687,11 +1687,21 @@ fn judge(app: &App, frame_dir: &Path, cli: &Cli) -> Verdict {
 /// harness that sends the *next* step's keys to a handler nobody intended, so
 /// the run is meaningless rather than failing.
 fn run(schedule: &[Event]) -> Result<Verdict, String> {
+    run_in(schedule, false)
+}
+
+/// [`run`] under a chosen notes layout. The layout is a parameter rather than
+/// part of the schedule, so `arb_event` and every recorded seed are untouched.
+fn run_in(schedule: &[Event], external: bool) -> Result<Verdict, String> {
     // Five seconds per contended acquisition would make this suite take hours.
     // Only the waiting is shortened; contention itself is real.
     frame::io::lock::cap_waits(Duration::from_millis(20));
 
-    let tmp = fixture();
+    let tmp = if external {
+        tui_steps::fixture_external()
+    } else {
+        fixture()
+    };
     let root = tmp.path();
     let frame_dir = root.join("frame");
 
@@ -2228,6 +2238,75 @@ fn a_version_nobody_contested_never_reaches_the_recovery_log() {
     assert!(verdict.lost_by_cli.is_empty(), "{:?}", verdict.lost_by_cli);
 }
 
+/// P8's claims about one run, under one notes layout.
+fn p8(schedule: &[Event], external: bool) -> Result<(), TestCaseError> {
+    let verdict = match run_in(schedule, external) {
+        Ok(verdict) => verdict,
+        Err(detail) => {
+            return Err(TestCaseError::fail(format!(
+                "{detail}\nschedule: {schedule:?}"
+            )));
+        }
+    };
+
+    prop_assert!(
+        verdict.still_unsaved.is_empty(),
+        "the TUI is still holding unsaved work at quiesce: {:?}\nschedule: {schedule:?}",
+        verdict.still_unsaved
+    );
+    prop_assert!(
+        verdict.lost_by_cli.is_empty(),
+        "the CLI wrote these and they are gone: {:?}\nschedule: {schedule:?}",
+        verdict.lost_by_cli
+    );
+    prop_assert!(
+        verdict.tracks_missing_row.is_empty(),
+        "the CLI configured these tracks and project.toml no longer has a row for them: {:?}\nschedule: {schedule:?}",
+        verdict.tracks_missing_row
+    );
+    prop_assert!(
+        verdict.tracks_wrong_state.is_empty(),
+        "these tracks are not in the state they are owed: {:?}\nschedule: {schedule:?}",
+        verdict.tracks_wrong_state
+    );
+    prop_assert!(
+        verdict.tracks_content_misplaced.is_empty(),
+        "these rows point at a file that is not there, so load_project drops the track: {:?}\nschedule: {schedule:?}",
+        verdict.tracks_content_misplaced
+    );
+    prop_assert!(
+        verdict.unjustified_setaside.is_empty(),
+        "the merge put these in the recovery log with no concurrent edit to justify it: {:?}\nschedule: {schedule:?}",
+        verdict.unjustified_setaside
+    );
+    prop_assert!(
+        verdict.unidentified_setaside.is_empty(),
+        "these survive only in the recovery log, in an entry that does not name the task: {:?}\nschedule: {schedule:?}",
+        verdict.unidentified_setaside
+    );
+    prop_assert!(
+        verdict.duplicated_titles.is_empty(),
+        "these titles are in the project more than once: {:?}\nschedule: {schedule:?}",
+        verdict.duplicated_titles
+    );
+    prop_assert!(
+        verdict.lost_by_tui.is_empty(),
+        "the TUI believes these are in the project and they are not on disk: {:?}\nschedule: {schedule:?}",
+        verdict.lost_by_tui
+    );
+    prop_assert!(
+        verdict.duplicate_ids.is_empty(),
+        "these ids were handed out twice: {:?}\nschedule: {schedule:?}",
+        verdict.duplicate_ids
+    );
+    if let Some(detail) = verdict.unsettled {
+        return Err(TestCaseError::fail(format!(
+            "{detail}\nschedule: {schedule:?}"
+        )));
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
@@ -2241,63 +2320,15 @@ proptest! {
         // is three or four track-level actions deep. The cost is a few seconds.
         schedule in prop::collection::vec(arb_event(), 1..28)
     ) {
-        let verdict = match run(&schedule) {
-            Ok(verdict) => verdict,
-            Err(detail) => return Err(TestCaseError::fail(format!("{detail}\nschedule: {schedule:?}"))),
-        };
+        p8(&schedule, false)?;
+    }
 
-        prop_assert!(
-            verdict.still_unsaved.is_empty(),
-            "the TUI is still holding unsaved work at quiesce: {:?}\nschedule: {schedule:?}",
-            verdict.still_unsaved
-        );
-        prop_assert!(
-            verdict.lost_by_cli.is_empty(),
-            "the CLI wrote these and they are gone: {:?}\nschedule: {schedule:?}",
-            verdict.lost_by_cli
-        );
-        prop_assert!(
-            verdict.tracks_missing_row.is_empty(),
-            "the CLI configured these tracks and project.toml no longer has a row for them: {:?}\nschedule: {schedule:?}",
-            verdict.tracks_missing_row
-        );
-        prop_assert!(
-            verdict.tracks_wrong_state.is_empty(),
-            "these tracks are not in the state they are owed: {:?}\nschedule: {schedule:?}",
-            verdict.tracks_wrong_state
-        );
-        prop_assert!(
-            verdict.tracks_content_misplaced.is_empty(),
-            "these rows point at a file that is not there, so load_project drops the track: {:?}\nschedule: {schedule:?}",
-            verdict.tracks_content_misplaced
-        );
-        prop_assert!(
-            verdict.unjustified_setaside.is_empty(),
-            "the merge put these in the recovery log with no concurrent edit to justify it: {:?}\nschedule: {schedule:?}",
-            verdict.unjustified_setaside
-        );
-        prop_assert!(
-            verdict.unidentified_setaside.is_empty(),
-            "these survive only in the recovery log, in an entry that does not name the task: {:?}\nschedule: {schedule:?}",
-            verdict.unidentified_setaside
-        );
-        prop_assert!(
-            verdict.duplicated_titles.is_empty(),
-            "these titles are in the project more than once: {:?}\nschedule: {schedule:?}",
-            verdict.duplicated_titles
-        );
-        prop_assert!(
-            verdict.lost_by_tui.is_empty(),
-            "the TUI believes these are in the project and they are not on disk: {:?}\nschedule: {schedule:?}",
-            verdict.lost_by_tui
-        );
-        prop_assert!(
-            verdict.duplicate_ids.is_empty(),
-            "these ids were handed out twice: {:?}\nschedule: {schedule:?}",
-            verdict.duplicate_ids
-        );
-        if let Some(detail) = verdict.unsettled {
-            return Err(TestCaseError::fail(format!("{detail}\nschedule: {schedule:?}")));
-        }
+    /// The same in the external notes layout, where a note edit lands in a
+    /// bucket shared by both writers and is merged section by section.
+    #[test]
+    fn p8_two_writers_do_not_lose_acknowledged_work_with_external_notes(
+        schedule in prop::collection::vec(arb_event(), 1..28)
+    ) {
+        p8(&schedule, true)?;
     }
 }

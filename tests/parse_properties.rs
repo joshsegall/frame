@@ -1936,3 +1936,228 @@ fn a_stranded_run_settles_in_one_write() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The fourth pair: note buckets (`frame/notes/<PREFIX>/*.md`)
+// ---------------------------------------------------------------------------
+//
+// Its own generators, so nothing above changes and no recorded seed is
+// orphaned. A body is where this format is fragile — it holds markdown of its
+// own, including lines shaped exactly like the `## ID` delimiter — so the body
+// generator is built around those: delimiter-shaped lines under 0–3 leading
+// backslashes, headings at other levels, unbalanced fences, and blank lines
+// inside and at the start.
+
+use frame::parse::bucket::{BUCKET_HEADER, parse_bucket, serialize_bucket};
+
+const BUCKET_LINES: &[&str] = &[
+    "plain prose",
+    "## BAC-1",
+    "\\## BAC-1",
+    "\\\\## BAC-2",
+    "\\\\\\## BAC-b230.c1",
+    "## not an id",
+    "### BAC-3",
+    "# BAC-4",
+    "##BAC-5",
+    "## BAC-6 trailing",
+    "```",
+    "```rust",
+    "  indented code",
+    "- a list item",
+    "- note: looks like metadata",
+    "<!-- a comment -->",
+    BUCKET_HEADER,
+    "\\",
+    "## ",
+];
+
+fn arb_body() -> impl Strategy<Value = String> {
+    let line = prop_oneof![
+        3 => prop::sample::select(BUCKET_LINES).prop_map(str::to_string),
+        1 => Just(String::new()),
+    ];
+    prop::collection::vec(line, 1..8).prop_map(|mut lines| {
+        // A note value never ends blank (the task parser trims it), and has
+        // something in it.
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push("x".to_string());
+        }
+        lines.join("\n")
+    })
+}
+
+fn arb_bucket_id() -> impl Strategy<Value = String> {
+    (
+        prop::option::of(prop::sample::select(["b", "c", "zz"].as_slice())),
+        0u32..300,
+        prop::option::of((prop::option::of(Just("c")), 1u32..12)),
+    )
+        .prop_map(|(tok, n, child)| {
+            let mut id = format!("BAC-{}{}", tok.unwrap_or(""), n);
+            if let Some((ct, cn)) = child {
+                id.push_str(&format!(".{}{}", ct.unwrap_or(""), cn));
+            }
+            id
+        })
+}
+
+fn arb_bucket_model() -> impl Strategy<Value = (Vec<(String, String)>, LineEnding)> {
+    (
+        prop::collection::btree_map(arb_bucket_id(), arb_body(), 1..6),
+        arb_eol(),
+    )
+        .prop_map(|(m, eol)| (m.into_iter().collect(), eol))
+}
+
+/// Any text, bucket-flavoured: the lines above plus the general soup.
+fn arb_bucket_soup() -> impl Strategy<Value = String> {
+    (
+        prop::collection::vec(
+            prop_oneof![
+                2 => prop::sample::select(BUCKET_LINES).prop_map(str::to_string),
+                1 => Just(String::new()),
+                1 => prop::sample::select(INTERESTING_LINES).prop_map(str::to_string),
+            ],
+            0..30,
+        ),
+        prop::bool::ANY,
+    )
+        .prop_map(|(lines, crlf)| lines.join(if crlf { "\r\n" } else { "\n" }))
+}
+
+/// A bucket frame could write, laid out the way a hand edit or another tool
+/// might leave it: header optional, sections in any order, blank lines anywhere
+/// between them.
+fn arb_writable_bucket_text() -> impl Strategy<Value = String> {
+    (
+        arb_bucket_model(),
+        prop::bool::ANY,
+        prop::collection::vec((0usize..3, 1usize..4), 6),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|((notes, eol), header, gaps, rot)| {
+            let mut notes = notes;
+            let n = notes.len();
+            notes.rotate_left(rot.index(n));
+            let mut out = String::new();
+            if header {
+                out.push_str(BUCKET_HEADER);
+                out.push_str("\n\n");
+            }
+            for (i, (id, body)) in notes.iter().enumerate() {
+                let one = serialize_bucket(&[(id.clone(), body.clone())], LineEnding::Lf).unwrap();
+                // Drop the header and the canonical spacing around the heading.
+                let section = one
+                    .split_once("\n\n")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or("")
+                    .split_once('\n')
+                    .map(|(_, after_heading)| after_heading.trim_start_matches('\n'))
+                    .unwrap_or("");
+                let (after_heading, after_body) = gaps[i % gaps.len()];
+                out.push_str(&format!("## {id}\n"));
+                out.push_str(&"\n".repeat(after_heading.min(1)));
+                out.push_str(section.trim_end_matches('\n'));
+                out.push('\n');
+                out.push_str(&"\n".repeat(after_body));
+            }
+            eol.apply(out)
+        })
+}
+
+fn canon_bucket(source: &str) -> String {
+    let b = parse_bucket(source);
+    let pairs: Vec<(String, String)> = b
+        .sections
+        .iter()
+        .map(|s| (s.id.clone(), s.body.clone()))
+        .collect();
+    serialize_bucket(&pairs, b.eol).unwrap_or_default()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// P1.
+    #[test]
+    fn p1_bucket_parse_never_panics(source in arb_bucket_soup(), soup in arb_soup()) {
+        let _ = parse_bucket(&source);
+        let _ = parse_bucket(&soup);
+    }
+
+    /// P2/P3: a set of notes written and read back is the same set, body for
+    /// body — delimiter-shaped lines at every escape depth included — in the
+    /// order frame sorts them, with the file's line ending.
+    #[test]
+    fn p3_bucket_model_survives_a_round_trip((notes, eol) in arb_bucket_model()) {
+        let text = serialize_bucket(&notes, eol).expect("non-empty notes write a bucket");
+        let back = parse_bucket(&text);
+        prop_assert!(back.has_header);
+        prop_assert!(back.preamble.is_empty());
+        prop_assert_eq!(back.eol, eol);
+        let mut want = notes.clone();
+        want.sort();
+        let mut got: Vec<(String, String)> =
+            back.sections.into_iter().map(|s| (s.id, s.body)).collect();
+        got.sort();
+        prop_assert_eq!(got, want);
+        // And the canonical form is a fixpoint of the pair.
+        prop_assert_eq!(canon_bucket(&text), text);
+    }
+
+    /// P4: whatever a bucket holds, rewriting it settles.
+    #[test]
+    fn p4_bucket_rewrites_converge(source in arb_bucket_soup()) {
+        if let Err((last, next)) = settle(&source, canon_bucket) {
+            return Err(TestCaseError::fail(format!(
+                "never settled in {MAX_REWRITES_TO_SETTLE} rewrites\nlast: {last:?}\nnext: {next:?}"
+            )));
+        }
+    }
+
+    /// P5: a canonical rewrite of a bucket frame could write — no stray text
+    /// before the first section, one section per ID — keeps every non-blank
+    /// line of every body. Compared as a multiset, since sections are sorted.
+    /// A bucket with stray text is refused by every writer rather than
+    /// rewritten, so it is not a case here; `p1` and `p4` still cover it.
+    #[test]
+    fn p5_a_bucket_rewrite_keeps_every_line(source in arb_writable_bucket_text()) {
+        let parsed = parse_bucket(&source);
+        let written = canon_bucket(&source);
+        let lines = |t: &str| {
+            let mut v: Vec<String> = t
+                .lines()
+                .filter(|l| !l.trim().is_empty() && *l != BUCKET_HEADER)
+                .map(str::to_string)
+                .collect();
+            v.sort();
+            v
+        };
+        // Headings of empty sections are dropped with them: an empty note has
+        // no section.
+        let empty: Vec<String> = parsed
+            .sections
+            .iter()
+            .filter(|s| s.body.trim().is_empty())
+            .map(|s| format!("## {}", s.id))
+            .collect();
+        let mut want = lines(&source);
+        for h in &empty {
+            if let Some(i) = want.iter().position(|l| l == h) {
+                want.remove(i);
+            }
+        }
+        prop_assert_eq!(lines(&written), want);
+    }
+
+    /// P6: a rewrite keeps the line ending.
+    #[test]
+    fn p6_a_bucket_write_keeps_the_line_ending(source in arb_writable_bucket_text()) {
+        let written = canon_bucket(&source);
+        prop_assert_eq!(LineEnding::detect(&written), LineEnding::detect(&source));
+    }
+}

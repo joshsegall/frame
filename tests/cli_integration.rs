@@ -10753,3 +10753,59 @@ fn an_interrupted_rekey_never_loses_a_note() {
         Some("subtask note")
     );
 }
+
+/// Crash injection between files in the external layout: whichever write is
+/// cut, every note is still readable on its task — at the old ID or the new —
+/// and `fr check --fix` leaves nothing but what it reports as needing a person.
+#[test]
+fn an_interrupted_write_in_the_external_layout_never_loses_a_note() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["add", "main", "Found later", "--found-from", "M-001"],
+            "notes/M/0000.md",
+        ),
+        (
+            &["add", "main", "Found later", "--found-from", "M-001"],
+            "tracks/main.md",
+        ),
+        (&["mv", "S-002", "--track", "main"], "notes/M/0000.md"),
+        (&["mv", "S-002", "--track", "main"], "tracks/main.md"),
+        (&["mv", "S-002", "--track", "main"], "tracks/side.md"),
+        (&["delete", "S-002", "--yes"], "tracks/side.md"),
+        (&["delete", "S-002", "--yes"], "notes/S/0000.md"),
+    ];
+    for (args, target) in cases {
+        let tmp = tempfile::TempDir::new().unwrap();
+        noted_project(tmp.path());
+        run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+        let (_o, _e, ok) = run_fr_env(tmp.path(), args, &[("FRAME_FAIL_WRITE", target)]);
+        let deleted = args[0] == "delete";
+        // The note on M-001 is never touched by these, and must read back.
+        assert_eq!(
+            note_of(tmp.path(), "M-001").as_deref(),
+            Some("First note\n\n## M-002\nsecond para"),
+            "{args:?} cut at {target}"
+        );
+        // S-002's note is somewhere: in a bucket (under S-002 or the ID it
+        // moved to), inline in a file, or — for a delete — in the recovery log.
+        let files: String = frame_snapshot(tmp.path()).into_values().collect();
+        let log = run_fr_ok(tmp.path(), &["recovery"]);
+        assert!(
+            files.contains("side note") || (deleted && log.contains("side note")),
+            "{args:?} cut at {target} (exit ok: {ok}): S-002's note is nowhere"
+        );
+        // Whatever check reports, --fix settles everything it can.
+        let _ = run_fr(tmp.path(), &["check", "--fix", "--yes"]);
+        let (out, _e, _ok) = run_fr(tmp.path(), &["check", "--json"]);
+        for tag in [
+            "note_misplaced",
+            "inline_note_in_external_layout",
+            "note_bucket_not_canonical",
+        ] {
+            assert!(
+                !out.contains(tag),
+                "{args:?} cut at {target}: {tag} survives --fix\n{out}"
+            );
+        }
+    }
+}

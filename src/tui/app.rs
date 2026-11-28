@@ -9400,4 +9400,77 @@ a = "A"
         );
         assert!(app.status_is_error);
     }
+
+    /// The CLI re-keys a task while the session holds the track: the note
+    /// follows the new ID, and the session's next save neither brings the old
+    /// section back nor drops the new one.
+    #[test]
+    fn a_rekey_by_another_writer_survives_the_sessions_next_save() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = notes_project(tmp.path(), true);
+        let frame_dir = app.project.frame_dir.clone();
+
+        let mut other = crate::io::project_io::load_project(tmp.path()).unwrap();
+        let mut tracks = other.tracks.clone();
+        let track = &mut other.tracks.iter_mut().find(|(id, _)| id == "a").unwrap().1;
+        let mint = crate::ops::ids::Mint::new(&frame_dir, "a", "A", None);
+        crate::ops::task_ops::reparent_task(
+            track,
+            "A-002",
+            Some("A-001"),
+            usize::MAX,
+            mint,
+            &mut tracks,
+        )
+        .unwrap();
+        crate::io::project_io::save_track(&frame_dir, "tracks/a.md", track).unwrap();
+        let bucket = std::fs::read_to_string(frame_dir.join("notes/A/0000.md")).unwrap();
+        assert!(bucket.contains("## A-001.1\n\nsecond"), "{bucket}");
+
+        // The session, not reloaded, edits something else and saves.
+        let t = app.find_track_mut("a").unwrap();
+        t.section_tasks_mut(SectionKind::Backlog).unwrap()[0].title = "One, edited".into();
+        t.section_tasks_mut(SectionKind::Backlog).unwrap()[0].dirty = true;
+        app.save_track_logged("a");
+
+        let bucket = std::fs::read_to_string(frame_dir.join("notes/A/0000.md")).unwrap();
+        assert!(
+            bucket.contains("## A-001.1\n\nsecond"),
+            "the note left its new ID: {bucket}"
+        );
+        assert!(
+            !bucket.contains("## A-002\n"),
+            "the old section came back: {bucket}"
+        );
+        let track = std::fs::read_to_string(frame_dir.join("tracks/a.md")).unwrap();
+        assert!(
+            track.contains("One, edited") && track.contains("A-001.1"),
+            "{track}"
+        );
+    }
+
+    /// Spec test 12: the archived read-only view, which `J` opens for an
+    /// archived ID, shows the note from its bucket.
+    #[test]
+    fn the_archived_view_reads_the_note_from_its_bucket() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let frame_dir = tmp.path().join("frame");
+        std::fs::create_dir_all(frame_dir.join("archive")).unwrap();
+        std::fs::write(
+            frame_dir.join("archive/a.md"),
+            "# Archive \u{2014} a\n\n- [x] `A-090` Archived work\n  - resolved: 2026-01-01\n  - note: kept in a bucket\n",
+        )
+        .unwrap();
+        let mut app = notes_project(tmp.path(), true);
+        let archive = std::fs::read_to_string(frame_dir.join("archive/a.md")).unwrap();
+        assert!(!archive.contains("note:"), "{archive}");
+        assert!(app.open_archived_detail("A-090", None));
+        let task = &app.archived_detail.as_ref().unwrap().task;
+        assert!(
+            task.metadata
+                .contains(&crate::model::Metadata::Note("kept in a bucket".into())),
+            "{:?}",
+            task.metadata
+        );
+    }
 }

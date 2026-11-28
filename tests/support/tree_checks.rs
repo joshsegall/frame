@@ -92,7 +92,10 @@ pub fn all_tasks(frame_dir: &Path) -> Vec<Task> {
     let mut out = Vec::new();
 
     for (path, text) in all_markdown(frame_dir) {
-        if path.components().any(|c| c.as_os_str() == "archive") {
+        if path
+            .components()
+            .any(|c| c.as_os_str() == "archive" || c.as_os_str() == "notes")
+        {
             continue;
         }
         let track = parse_track(&text);
@@ -168,7 +171,21 @@ pub fn unsettled(frame_dir: &Path) -> Option<String> {
         let is_archive = path.components().any(|c| c.as_os_str() == "archive");
         let is_whole_track = path.components().any(|c| c.as_os_str() == "_tracks");
         let is_inbox = path.file_name().is_some_and(|n| n == "inbox.md");
-        let rewritten = if is_inbox {
+        let is_bucket = path
+            .strip_prefix(frame_dir)
+            .ok()
+            .is_some_and(|rel| rel.starts_with("notes"));
+        let rewritten = if is_bucket {
+            // A bucket is settled when it is in canonical form: what frame
+            // writes for the notes it holds.
+            let bucket = frame::parse::parse_bucket(&text);
+            let pairs: Vec<(String, String)> = bucket
+                .sections
+                .iter()
+                .map(|s| (s.id.clone(), s.body.clone()))
+                .collect();
+            frame::parse::serialize_bucket(&pairs, bucket.eol).unwrap_or_default()
+        } else if is_inbox {
             serialize_inbox(&parse_inbox(&text).0)
         } else if is_archive && !is_whole_track {
             serialize_archive(&parse_archive(&text))
@@ -183,4 +200,63 @@ pub fn unsettled(frame_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Every note in the project, keyed by its task's **title**, read the way the
+/// code reads it — buckets attached in the external layout, inline otherwise —
+/// live tracks and archives together.
+///
+/// Titles rather than IDs for the same reason P7's dependency claim uses them:
+/// an ID is what a move or rename changes, and a note that followed its task
+/// to a new ID is conserved, not lost.
+pub fn notes_by_title(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut add = |task: &Task| {
+        for m in &task.metadata {
+            if let frame::model::task::Metadata::Note(n) = m {
+                let n = frame::parse::bucket::normalize_note(n);
+                if !n.trim().is_empty() {
+                    out.insert(task.title.clone(), n);
+                }
+            }
+        }
+    };
+    if let Ok(project) = project_io::load_project(root) {
+        for (_, track) in &project.tracks {
+            for t in tasks_of(track) {
+                add(t);
+            }
+        }
+    }
+    for list in project_io::archived_task_lists(&root.join("frame")) {
+        let mut flat = Vec::new();
+        for task in &list.tasks {
+            walk(task, &mut flat);
+        }
+        for t in flat {
+            add(t);
+        }
+    }
+    out
+}
+
+/// Bucket sections whose ID no task under `frame/` holds. Empty in a healthy
+/// project: a note is removed with its task and moved with its ID.
+pub fn orphan_sections(frame_dir: &Path) -> Vec<String> {
+    let (_, ids) = present(frame_dir);
+    let mut out = Vec::new();
+    for (path, text) in all_markdown(frame_dir) {
+        let Ok(rel) = path.strip_prefix(frame_dir) else {
+            continue;
+        };
+        if !rel.starts_with("notes") {
+            continue;
+        }
+        for s in frame::parse::parse_bucket(&text).sections {
+            if !ids.contains(&s.id) {
+                out.push(format!("{} in {}", s.id, rel.display()));
+            }
+        }
+    }
+    out
 }
