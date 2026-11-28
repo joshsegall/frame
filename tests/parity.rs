@@ -253,11 +253,10 @@ shelf = "H"
 // ---------------------------------------------------------------------------
 
 fn fr_bin() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // test binary name
-    path.pop(); // deps/
-    path.push("fr");
-    path
+    // Cargo builds the binary for an integration test and says where. Deriving
+    // it from the test's own path broke when Cargo 1.100 moved test
+    // executables out of `target/debug/deps/`.
+    PathBuf::from(env!("CARGO_BIN_EXE_fr"))
 }
 
 fn run_fr(dir: &Path, args: &[&str]) -> String {

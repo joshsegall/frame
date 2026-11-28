@@ -9,12 +9,10 @@ use std::process::Command;
 
 /// Get the path to the built `fr` binary.
 fn fr_bin() -> PathBuf {
-    // cargo test builds to target/debug/
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // remove test binary name
-    path.pop(); // remove deps/
-    path.push("fr");
-    path
+    // Cargo builds the binary for an integration test and says where. Deriving
+    // it from the test's own path broke when Cargo 1.100 moved test
+    // executables out of `target/debug/deps/`.
+    PathBuf::from(env!("CARGO_BIN_EXE_fr"))
 }
 
 /// Create a minimal test project in the given directory.
