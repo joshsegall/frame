@@ -453,8 +453,13 @@ fn render_tabs(frame: &mut Frame, app: &mut App, area: Rect) -> Vec<usize> {
         };
 
         // Render fully visible track tabs
-        for i in full_start..full_end {
-            let label = &layout.labels[i];
+        for (i, label) in layout
+            .labels
+            .iter()
+            .enumerate()
+            .take(full_end)
+            .skip(full_start)
+        {
             let is_cc = Some(i) == cc_focus_idx;
             render_track_tab(&mut spans, app, i, label, is_cc, &sep, &mut sep_cols);
         }
