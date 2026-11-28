@@ -2224,6 +2224,7 @@ fn cmd_layout(args: LayoutCmd, json: bool) -> Result<(), Box<dyn std::error::Err
             "empty_notes_dropped": report.empty_notes_dropped,
             "non_canonical": report.non_canonical,
             "orphan_notes": report.orphans,
+            "joined_notes": report.joined,
         });
         println!("{}", serde_json::to_string_pretty(&with_dry_run(out))?);
         return Ok(());
@@ -2275,9 +2276,15 @@ fn cmd_layout(args: LayoutCmd, json: bool) -> Result<(), Box<dyn std::error::Err
             report.empty_notes_dropped
         );
     }
+    if !report.joined.is_empty() {
+        println!(
+            "  joined two or more note: fields into one, separated by a blank line: {}",
+            report.joined.join(", ")
+        );
+    }
     if !report.non_canonical.is_empty() {
         println!(
-            "  {} task(s) were not in canonical form and were rewritten, so converting back will              not give the same bytes for them: {}",
+            "  {} task(s) were not in canonical form and were rewritten, so converting back will not give the same bytes for them: {}",
             report.non_canonical.len(),
             report.non_canonical.join(", ")
         );

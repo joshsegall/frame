@@ -10809,3 +10809,22 @@ fn an_interrupted_write_in_the_external_layout_never_loses_a_note() {
         }
     }
 }
+
+/// A task with two `note:` fields — a shape real projects carry — converts
+/// with both joined by a blank line, and is named in the report.
+#[test]
+fn layout_joins_a_task_with_two_notes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    create_test_project(tmp.path());
+    write_track(
+        tmp.path(),
+        "side",
+        "# Side Track\n\n## Backlog\n\n- [ ] `S-001` one\n  - note: first\n  - note: second\n\n## Done\n",
+    );
+    let out = run_fr_ok(tmp.path(), &["layout", "notes", "external"]);
+    assert!(out.contains("joined") && out.contains("S-001"), "{out}");
+    assert_eq!(
+        note_of(tmp.path(), "S-001").as_deref(),
+        Some("first\n\nsecond")
+    );
+}

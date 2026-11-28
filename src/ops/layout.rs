@@ -101,6 +101,8 @@ pub struct Census {
     pub non_canonical: Vec<String>,
     /// IDs with a note that no task holds.
     pub orphans: Vec<String>,
+    /// Tasks that had two or more `note:` fields, joined into one.
+    pub joined: Vec<String>,
 }
 
 /// The duplicate rule: identical keeps one, a prefix keeps the longer, anything
@@ -130,6 +132,18 @@ fn inline_note(task: &Task) -> Result<Option<&str>, ()> {
     Ok(found)
 }
 
+/// Every `note:` value a task carries, in file order.
+fn all_notes(task: &Task) -> Vec<String> {
+    task.metadata
+        .iter()
+        .filter_map(|m| match m {
+            Metadata::Note(n) => Some(normalize_note(n)),
+            _ => None,
+        })
+        .filter(|n| !is_empty_note(n))
+        .collect()
+}
+
 /// A task's own lines as the serializer writes them in canonical form.
 fn canonical_lines(task: &Task) -> Vec<String> {
     let mut t = task.clone();
@@ -150,6 +164,7 @@ pub fn census(frame_dir: &Path, target: NotesSettings) -> Census {
         empty_notes: 0,
         non_canonical: Vec::new(),
         orphans: Vec::new(),
+        joined: Vec::new(),
     };
 
     let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
@@ -166,15 +181,18 @@ pub fn census(frame_dir: &Path, target: NotesSettings) -> Census {
             if let Some(id) = &task.id {
                 *seen_ids.entry(id.to_string()).or_default() += 1;
             }
+            let joined;
             let note = match inline_note(task) {
                 Ok(n) => n,
+                // Two `note:` fields are joined the way `fr note` appends:
+                // a blank line between them. Nothing is lost, and the task is
+                // named in the report.
                 Err(()) => {
-                    c.blockers.push(format!(
-                        "{} in {} has two note: fields; merge them by hand",
-                        label(task),
-                        rel
-                    ));
-                    continue;
+                    joined = all_notes(task).join("\n\n");
+                    if let Some(id) = &task.id {
+                        c.joined.push(id.to_string());
+                    }
+                    Some(joined.as_str())
                 }
             };
             let Some(note) = note else { continue };
@@ -316,6 +334,7 @@ pub struct LayoutReport {
     pub empty_notes_dropped: usize,
     pub non_canonical: Vec<String>,
     pub orphans: Vec<String>,
+    pub joined: Vec<String>,
     /// Nothing to do: the project was already in the target layout and form.
     pub unchanged: bool,
 }
@@ -396,6 +415,7 @@ pub fn convert(
         },
         non_canonical: c.non_canonical.clone(),
         orphans: c.orphans.clone(),
+        joined: c.joined.clone(),
         ..Default::default()
     };
 
