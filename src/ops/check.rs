@@ -174,39 +174,28 @@ pub enum CheckError {
         /// the track if it is adopted.
         title: Option<String>,
     },
-    /// A task note has passed `limits.note_soft_max_bytes` and wants editing
-    /// down.
+    /// A task note is longer than `limits.note_max_bytes`: past the size
+    /// frame's own commands will grow a note to.
     ///
-    /// **The one finding here that is not about something being wrong**, and the
-    /// only reason it is an error is that nothing else would get it cleared. Its
-    /// sibling `limits.note_max_bytes` is a wall: an append arrives, is refused,
-    /// and whoever sent it now has to read 16 KB of note before they can cut a
-    /// line of it. That is the most expensive possible moment to ask for
-    /// curation, and it is the moment the wall picks. This threshold moves the
-    /// same request earlier, to where the note is half that size and a paragraph
-    /// still comes out easily — and an advisory that never has to be cleared is
-    /// one that never is, which is how the notes it is trying to prevent got
-    /// written in the first place.
+    /// **An error because a gate needs one number to trust.** `fr note` already
+    /// refuses to lengthen such a note, so a hook or agent checking before a
+    /// commit is asking the same question; reporting it here means that check
+    /// can rely on `fr check`'s exit status instead of keeping its own copy of
+    /// the limit, which would drift the first time a project changed it.
     ///
-    /// **Deliberately reversing the older rule that check said nothing about
-    /// note size.** That rule was right about `note_max_bytes` and is unchanged
-    /// for it: a note past the cap may have been hand-written, may predate the
-    /// limit, and is a supported state rather than damage. It is wrong as a rule
-    /// about *every* size threshold, because it left frame with no way to say
-    /// "this one is on its way to being a problem" at any size at all. The two
-    /// numbers now divide that: the cap governs frame's own writes and stays
-    /// silent here, this one is the judgement and is said out loud. A project
-    /// that disagrees sets `note_soft_max_bytes` to its own number, to
-    /// `note_max_bytes`, above it, or to `"off"`.
+    /// Nothing is malformed, and the note may predate the limit or have been
+    /// written by hand — which is exactly when someone needs telling, because
+    /// the non-increasing rule leaves it that long until it is rewritten.
+    /// `note_max_bytes = "off"` silences it along with the write guard.
     ///
-    /// Live tracks only, matching every other per-task check: an archived note
-    /// is not one anyone is going to edit.
+    /// Reported instead of `oversize_note`, never alongside it: one note, one
+    /// finding. Live tracks only, matching every other per-task check.
     ///
     /// **No `--fix`.** What a note should say once it is shorter is the whole
     /// task, and truncating one destroys the record it exists to be. `fr show`
     /// the task and rewrite it with `fr note --replace`.
-    #[serde(rename = "oversize_note")]
-    OversizeNote {
+    #[serde(rename = "note_over_cap")]
+    NoteOverCap {
         track_id: String,
         /// `None` for a task that has no ID yet; `title` identifies it instead.
         task_id: Option<String>,
@@ -444,17 +433,38 @@ pub enum CheckWarning {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         suggest_external_notes: bool,
     },
+    /// A task note has passed `limits.note_soft_max_bytes` and wants editing
+    /// down.
+    ///
+    /// The cap is a wall: an append arrives, is refused, and whoever sent it
+    /// now has to read 16 KB of note before they can cut a line of it. This
+    /// threshold makes the same request earlier, while the note is half that
+    /// size and a paragraph still comes out easily.
+    ///
+    /// **A warning, not an error, because it is a judgement about writing
+    /// rather than a condition anything enforces.** A long note fails nothing,
+    /// and a check that stays red on every one of them is a check no gate can
+    /// use: the finding that matters on a given commit drowns among the ones
+    /// that have been there for months. A note that reaches the cap becomes
+    /// [`CheckError::NoteOverCap`] instead.
+    ///
+    /// Live tracks only: an archived note is not one anyone is going to edit.
+    /// No `--fix`, for the reason `note_over_cap` has none.
+    #[serde(rename = "oversize_note")]
+    OversizeNote {
+        track_id: String,
+        /// `None` for a task that has no ID yet; `title` identifies it instead.
+        task_id: Option<String>,
+        title: String,
+        note_bytes: usize,
+        limit_bytes: usize,
+    },
     /// A task note already holds the same run of lines twice — the residue of
     /// appends that were meant to be replacements, before the write guard
     /// existed or with it switched off.
     ///
-    /// **A warning, where [`CheckError::OversizeNote`] is an error, and the
-    /// difference is what each asks of its reader.** An oversize note has to be
-    /// rewritten, and until someone does that the condition is exactly as true
-    /// as it was — so it stays red. Duplication names a specific run of text and
-    /// the work is bounded: delete one copy. It is also the finding a long note
-    /// most often carries *as well*, and a single overgrown note failing check
-    /// twice for one afternoon's work would teach the reader to skim both.
+    /// A warning: duplication names a specific run of text and the work is
+    /// bounded — delete one copy.
     ///
     /// Nobody, ever, means to store their note twice. It is mechanically
     /// identifiable rather than a judgement about writing: the same exact-match
@@ -1345,12 +1355,20 @@ fn check_note_limits(project: &Project, result: &mut CheckResult) {
         .limits
         .note_repeat_bytes
         .map(|b| b.bytes() as usize);
-    let soft_max = project
-        .config
-        .limits
-        .note_soft_max_bytes
-        .map(|b| b.bytes() as usize);
-    if repeat.is_none() && soft_max.is_none() {
+    let limits = NoteLimits {
+        repeat,
+        soft_max: project
+            .config
+            .limits
+            .note_soft_max_bytes
+            .map(|b| b.bytes() as usize),
+        cap: project
+            .config
+            .limits
+            .note_max_bytes
+            .map(|b| b.bytes() as usize),
+    };
+    if limits.repeat.is_none() && limits.soft_max.is_none() && limits.cap.is_none() {
         return;
     }
     for (track_id, track) in &project.tracks {
@@ -1359,24 +1377,30 @@ fn check_note_limits(project: &Project, result: &mut CheckResult) {
                 continue;
             };
             for task in tasks {
-                check_task_note_limits(task, track_id, repeat, soft_max, result);
+                check_task_note_limits(task, track_id, &limits, result);
             }
         }
     }
 }
 
+/// The three note-size thresholds `fr check` applies, `None` where switched off.
+struct NoteLimits {
+    repeat: Option<usize>,
+    soft_max: Option<usize>,
+    cap: Option<usize>,
+}
+
 fn check_task_note_limits(
     task: &Task,
     track_id: &str,
-    repeat: Option<usize>,
-    soft_max: Option<usize>,
+    limits: &NoteLimits,
     result: &mut CheckResult,
 ) {
     if let Some(note) = task.metadata.iter().find_map(|m| match m {
         Metadata::Note(n) => Some(n),
         _ => None,
     }) {
-        if let Some(min_len) = repeat
+        if let Some(min_len) = limits.repeat
             && let Some(run) = crate::ops::task_ops::self_repeated_note_run(note, Some(min_len))
         {
             result.warnings.push(CheckWarning::DuplicatedNoteText {
@@ -1387,18 +1411,29 @@ fn check_task_note_limits(
                 note_bytes: note.len(),
             });
         }
-        if crate::ops::task_ops::note_wants_curation(note.len(), soft_max) {
-            result.errors.push(CheckError::OversizeNote {
+        let task_id = task.id.as_ref().map(|id| id.to_string());
+        if let Some(cap) = limits.cap
+            && note.len() > cap
+        {
+            result.errors.push(CheckError::NoteOverCap {
                 track_id: track_id.to_string(),
-                task_id: task.id.as_ref().map(|id| id.to_string()),
+                task_id,
                 title: task.title.clone(),
                 note_bytes: note.len(),
-                limit_bytes: soft_max.unwrap_or(0),
+                limit_bytes: cap,
+            });
+        } else if crate::ops::task_ops::note_wants_curation(note.len(), limits.soft_max) {
+            result.warnings.push(CheckWarning::OversizeNote {
+                track_id: track_id.to_string(),
+                task_id,
+                title: task.title.clone(),
+                note_bytes: note.len(),
+                limit_bytes: limits.soft_max.unwrap_or(0),
             });
         }
     }
     for sub in &task.subtasks {
-        check_task_note_limits(sub, track_id, repeat, soft_max, result);
+        check_task_note_limits(sub, track_id, limits, result);
     }
 }
 

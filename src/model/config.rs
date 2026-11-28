@@ -221,9 +221,10 @@ impl Default for CleanConfig {
 ///
 /// What `fr check` says about them varies by limit, and says which of the two
 /// jobs that limit is doing. [`LimitsConfig::note_max_bytes`] is the wall
-/// frame's own commands stop at and check is silent about it — a note already
-/// past it is a supported state, not damage. [`LimitsConfig::note_soft_max_bytes`]
-/// exists to be acted on, so check reports it as an error.
+/// frame's own commands stop at, and check reports a note past it as an error
+/// so a pre-commit gate can trust check's exit status.
+/// [`LimitsConfig::note_soft_max_bytes`] is a judgement about writing, so check
+/// reports it as a warning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LimitsConfig {
     /// The largest note frame's own commands will *grow* a note to.
@@ -237,43 +238,28 @@ pub struct LimitsConfig {
     /// off a note that big except one edit landing under the limit in a single
     /// shot.
     ///
+    /// `fr check` reports a note past it as `note_over_cap`, an error.
+    ///
     /// `"off"` (or `0`) disables the limit.
     #[serde(default = "default_note_max_bytes", deserialize_with = "de_limit")]
     pub note_max_bytes: Option<ByteSize>,
     /// The size past which a note is considered to want curation.
     ///
-    /// **The soft half of [`Self::note_max_bytes`], and the one meant to be
-    /// felt.** The hard cap is a wall: a write arrives, is refused, and the
-    /// text the caller was holding is theirs to shorten and resend — which is
-    /// most expensive exactly where it lands, because by then there is 16 KB of
-    /// note to read before anything can be cut. This threshold is the same
-    /// pressure applied while curation is still cheap: `fr note` warns on any
-    /// write that leaves the note past it and writes anyway, and `fr check`
-    /// reports one as an error.
+    /// **The soft half of [`Self::note_max_bytes`].** The hard cap is a wall: a
+    /// write arrives, is refused, and the text the caller was holding is theirs
+    /// to shorten and resend — which is most expensive exactly where it lands,
+    /// because by then there is 16 KB of note to read before anything can be
+    /// cut. This threshold applies the same pressure while curation is still
+    /// cheap: `fr note` warns on any write that leaves the note past it and
+    /// writes anyway, and `fr check` reports one as a warning.
     ///
-    /// **`fr check` errors here where it says nothing about `note_max_bytes`,
-    /// and the difference is what each number is for.** The cap governs frame's
-    /// own commands and nothing else — a project that already holds a 148 KB
-    /// note is a supported state, and calling it damage would be second-guessing
-    /// an author who may well have hand-written it. This one exists to be acted
-    /// on. It sits below the cap precisely so that reaching it means "edit this
-    /// down before it becomes a wall", and an advisory nobody ever has to clear
-    /// is one nobody clears.
+    /// **A warning where the cap is an error**, because a long note fails
+    /// nothing, and a check that stayed red on every one of them could not gate
+    /// a commit. A note past both gets the cap's error alone.
     ///
-    /// **Independent of the cap, deliberately: nothing clamps it either way, and
-    /// the question asked is only ever "is this note longer than this number".**
-    /// At the default it fires well before the wall. Set equal to
-    /// `note_max_bytes` it fires only at it. Set *above* the cap it stops
-    /// reporting the band between the two — and keeps reporting everything above
-    /// itself, which is the part that matters, because a note only gets past the
-    /// cap by predating it and then sitting there. Nothing trims such a note;
-    /// the non-increasing rule leaves it exactly as long as it was until someone
-    /// rewrites it, so a project can hold dormant 140 KB notes indefinitely and
-    /// those are precisely the ones worth naming. Raising this knob is how a
-    /// project picks *which* of them it wants to hear about, not a way to stop
-    /// hearing about any.
+    /// Independent of the cap: nothing clamps it either way.
     ///
-    /// `"off"` (or `0`) is the only setting that silences it outright.
+    /// `"off"` (or `0`) silences it.
     #[serde(default = "default_note_soft_max_bytes", deserialize_with = "de_limit")]
     pub note_soft_max_bytes: Option<ByteSize>,
     /// Live content — `## Backlog` plus `## Parked` — past which `fr check`

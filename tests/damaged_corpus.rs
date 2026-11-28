@@ -837,10 +837,9 @@ const CASES: &[Case] = &[
         provenance: "a note that kept being appended to — the ordinary way a \
                      record of an investigation turns into a document. Nothing \
                      here is malformed and no repair can help: what the note \
-                     should say once it is shorter is the whole task. It is an \
-                     error rather than an advisory because the note stays exactly \
-                     this long until someone rewrites it, and an advisory nobody \
-                     has to clear is one nobody clears. The case tightens \
+                     should say once it is shorter is the whole task. A warning: \
+                     a long note fails nothing, and a check that stays red on every \
+                     one of them cannot gate a commit. The case tightens \
                      `limits.note_soft_max_bytes` rather than writing 8 KB of \
                      fixture, which is the same condition at a workable size",
         covers: &["oversize_note"],
@@ -861,12 +860,49 @@ const CASES: &[Case] = &[
             );
             Built::Ok
         },
-        expect: &[error(
+        expect: &[warning(
             "oversize_note",
             &[
                 ("task_id", Match::Eq("M-004")),
                 ("note_bytes", Match::Eq("400")),
                 ("limit_bytes", Match::Eq("200")),
+            ],
+        )],
+        repair: Repair::None,
+    },
+    Case {
+        name: "note-over-cap",
+        provenance: "a note written by hand or before the project had a cap, \
+                     past the size `fr note` will grow a note to. An error, so a \
+                     pre-commit gate can trust `fr check`'s exit status instead of \
+                     carrying its own copy of the limit. Reported in place of \
+                     `oversize_note`, not beside it, though the note is past the \
+                     soft limit too. The case tightens `limits.note_max_bytes` \
+                     rather than writing 16 KB of fixture",
+        covers: &["note_over_cap"],
+        build: |root| {
+            let toml_path = root.join("frame/project.toml");
+            let text = fs::read_to_string(&toml_path).unwrap();
+            fs::write(
+                &toml_path,
+                format!("{text}\n[limits]\nnote_max_bytes = 300\nnote_soft_max_bytes = 200\n"),
+            )
+            .unwrap();
+            append_backlog(
+                root,
+                &format!(
+                    "- [ ] `M-004` Carries a note past the cap\n  - added: 2026-01-01\n  - note:\n    {}\n",
+                    "x".repeat(400)
+                ),
+            );
+            Built::Ok
+        },
+        expect: &[error(
+            "note_over_cap",
+            &[
+                ("task_id", Match::Eq("M-004")),
+                ("note_bytes", Match::Eq("400")),
+                ("limit_bytes", Match::Eq("300")),
             ],
         )],
         repair: Repair::None,

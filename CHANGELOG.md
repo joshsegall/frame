@@ -6,7 +6,7 @@ All notable changes to frame will be documented in this file.
 
 > **Breaking, in one place each — read these five if you script `fr`, parse its JSON, or run `fr check` unattended:**
 > 1. `fr note` exits non-zero on an append that would leave a note over `limits.note_max_bytes` (16 KB) and longer than it was, or that repeats a run of lines the note already holds. There is no `--force`; set the limit to `"off"` for the old behaviour.
-> 2. `fr check` exits non-zero on three new errors — a duplicate section, a `##` heading frame does not recognise, and a task note past `limits.note_soft_max_bytes` (8 KB). A project that passed on 0.2.0 can fail on this release with nothing on disk having changed; the note error in particular fires on every note already over 8 KB, all at once. Set `note_soft_max_bytes = "off"` for the old behaviour.
+> 2. `fr check` exits non-zero on three new errors — a duplicate section, a `##` heading frame does not recognise, and a task note past `limits.note_max_bytes` (16 KB). A project that passed on 0.2.0 can fail on this release with nothing on disk having changed; the note error in particular fires on every note already over 16 KB, all at once. Set `note_max_bytes = "off"` for the old behaviour.
 > 3. `fr clean` archives on a size trigger as well as a count one, `clean.done_bytes_threshold` (256 KB). The first clean after upgrading may move a large batch, and the TUI cleans on its own, so it can happen unattended. `"off"` keeps the count trigger alone.
 > 4. `--json` on the 25 write commands emits a document where it used to print human text, and refuses to answer a confirmation prompt: `fr delete`, `fr track rename --prefix` and `fr check --fix` need `--yes` alongside it. `fr merge --resolve` is the twenty-fifth; the `fr merge` driver form printed nothing on stdout before and now prints a document, which is additive.
 > 5. `--json` task output changes key order, and a task's metadata lines are reordered in the markdown the first time frame edits that task. No keys added, removed or retyped.
@@ -54,7 +54,7 @@ All notable changes to frame will be documented in this file.
 
   Frame notes are markdown in git, so an unstaged clobber is recoverable. What was missing was anything to notice *while* it was still unstaged — and frame commits are batched, so a clobber can ride along inside one as a legitimate-looking one-line change.
 
-- **`limits.note_soft_max_bytes` (8 KB): the size past which a note wants editing down.** `fr note` warns on any write that leaves the note over it and writes anyway; `fr check` reports it as an **error**. It is the same request for curation `note_max_bytes` makes, moved to where it is cheap to act on — the cap is a wall, and by the time an append bounces off it there is 16 KB of note to read before a line can be cut. 8 KB clears the band a note doing its job occupies: a dated investigation record with file:line citations, the thing a note is *for*, runs 2–6 KB.
+- **`limits.note_soft_max_bytes` (8 KB): the size past which a note wants editing down.** `fr note` warns on any write that leaves the note over it and writes anyway, and `fr check` reports it as a warning. It is the same request for curation `note_max_bytes` makes, moved to where it is cheap to act on — the cap is a wall, and by the time an append bounces off it there is 16 KB of note to read before a line can be cut. 8 KB clears the band a note doing its job occupies: a dated investigation record with file:line citations, the thing a note is *for*, runs 2–6 KB.
 
   An error rather than an advisory because the condition stays exactly as true as it was until someone rewrites the note, and an advisory nobody ever has to clear is one nobody clears — which is how the notes it exists to prevent get written. There is no `--fix`: what a note should say once it is shorter is the whole task.
 
@@ -93,7 +93,9 @@ All notable changes to frame will be documented in this file.
 
   In the TUI the rule is enforced at the keystroke: the note field caps at `max(limit, length when opened)`, so an oversize note opens intact and can only shrink, and a paste that will not fit is rejected whole rather than clipped — keeping its first N bytes would silently discard the tail. Nothing typed is ever discarded at save time.
 
-  There is no `--force`; `note_max_bytes = "off"` is the escape hatch. `fr import` is exempt, because importing is how content that predates a limit gets in, and `fr check` does not report an oversize note as damage: this is a guardrail on authoring, not an invariant on the file.
+  There is no `--force`; `note_max_bytes = "off"` is the escape hatch. `fr import` is exempt, because importing is how content that predates a limit gets in.
+
+  **`fr check` errors on a note past the cap**, as `note_over_cap` with `limit_bytes` in `--json`, so a pre-commit hook can rely on check's exit status instead of keeping its own copy of the number. A note past both limits gets this error alone, not the soft-limit warning beside it.
 
 - **BREAKING: Size-based archiving, `clean.done_bytes_threshold` (256 KB) and `done_bytes_retain` (64 KB).** A second, independent trigger alongside `done_threshold`. The count trigger cannot tell 173 done tasks averaging 9 KB from 173 one-liners, which is how a track carrying 1.5 MB of finished work sat under a threshold of 250 and never archived anything.
 
@@ -113,7 +115,7 @@ All notable changes to frame will be documented in this file.
 
 - **`fr check` reports a note that already holds the same text twice**, at the same `limits.note_repeat_bytes` threshold, so what it names is precisely what `fr note` would now refuse. The write guard only looks forward — it stops a note growing another copy of itself and can do nothing about the copies already there, and the note it was written for had eight, 110 KB of its 139 KB, with nothing short of reading every note in the project to surface it.
 
-  Reported where an oversize note deliberately is not, and the difference is intent: a long note is a supported state, but nobody means to store their note twice. It is mechanically identifiable rather than a judgement about someone's writing. A warning, with no `--fix` — which copy to keep stops being decidable as soon as the copies diverge, and after a few rounds of section-rewriting they have.
+  Nobody means to store their note twice, and it is mechanically identifiable rather than a judgement about someone's writing. A warning, with no `--fix` — which copy to keep stops being decidable as soon as the copies diverge, and after a few rounds of section-rewriting they have.
 
 - **BREAKING: `fr check` errors on a `##` heading frame does not recognise**, in tracks, archives and the inbox alike. Reported even when nothing is behind it: in a track file the parser sends an unknown heading to literal text and every task line after it too, so the heading is a trapdoor rather than a decoration. `frame/archive/_tracks/` is exempt, being whole archived track files whose `## Backlog` is correct.
 

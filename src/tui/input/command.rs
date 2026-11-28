@@ -752,7 +752,7 @@ pub(super) fn palette_check_project(app: &mut App) {
                 check::CheckError::DuplicateId { task_id, track_ids } => {
                     format!("  {} duplicated in: {}", task_id, track_ids.join(", "))
                 }
-                check::CheckError::OversizeNote {
+                check::CheckError::NoteOverCap {
                     track_id,
                     task_id,
                     title,
@@ -765,7 +765,7 @@ pub(super) fn palette_check_project(app: &mut App) {
                         None => format!("\"{}\"", title),
                     };
                     format!(
-                        "  [{}] {} note is {}, past the {} limit — edit it down",
+                        "  [{}] {} note is {}, past the {} cap — edit it down",
                         track_id,
                         who,
                         ByteSize(*note_bytes as u64).human(),
@@ -904,6 +904,26 @@ pub(super) fn palette_check_project(app: &mut App) {
                         "  [{}] {} of open work exceeds the {} limit",
                         track_id,
                         ByteSize(*live_bytes as u64).human(),
+                        ByteSize(*limit_bytes as u64).human(),
+                    )
+                }
+                check::CheckWarning::OversizeNote {
+                    track_id,
+                    task_id,
+                    title,
+                    note_bytes,
+                    limit_bytes,
+                } => {
+                    use crate::model::config::ByteSize;
+                    let who = match task_id {
+                        Some(id) => id.clone(),
+                        None => format!("\"{}\"", title),
+                    };
+                    format!(
+                        "  [{}] {} note is {}, past the {} limit — edit it down",
+                        track_id,
+                        who,
+                        ByteSize(*note_bytes as u64).human(),
                         ByteSize(*limit_bytes as u64).human(),
                     )
                 }

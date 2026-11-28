@@ -1579,7 +1579,7 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
                             track_ids.join(", ")
                         );
                     }
-                    check::CheckError::OversizeNote {
+                    check::CheckError::NoteOverCap {
                         track_id,
                         task_id,
                         title,
@@ -1592,7 +1592,7 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
                             None => format!("\"{}\"", title),
                         };
                         println!(
-                            "  [{}] {} note is {}, past the {} limit (limits.note_soft_max_bytes) — `fr show {}` and edit it down with `fr note --replace`",
+                            "  [{}] {} note is {}, past the {} cap (limits.note_max_bytes) — `fr show {}` and edit it down with `fr note --replace`",
                             track_id,
                             who,
                             ByteSize(*note_bytes as u64).human(),
@@ -1737,6 +1737,27 @@ fn cmd_check(args: CheckArgs, json: bool) -> Result<(), Box<dyn std::error::Erro
                     | check::CheckWarning::OversizeBucket { .. }
                     | check::CheckWarning::OversizeArchive { .. }) => {
                         println!("{}", w.notes_message().unwrap_or_default());
+                    }
+                    check::CheckWarning::OversizeNote {
+                        track_id,
+                        task_id,
+                        title,
+                        note_bytes,
+                        limit_bytes,
+                    } => {
+                        use crate::model::config::ByteSize;
+                        let who = match task_id {
+                            Some(id) => id.clone(),
+                            None => format!("\"{}\"", title),
+                        };
+                        println!(
+                            "  [{}] {} note is {}, past the {} limit (limits.note_soft_max_bytes) — `fr show {}` and edit it down with `fr note --replace`",
+                            track_id,
+                            who,
+                            ByteSize(*note_bytes as u64).human(),
+                            ByteSize(*limit_bytes as u64).human(),
+                            who,
+                        );
                     }
                     check::CheckWarning::DuplicatedNoteText {
                         track_id,
@@ -3099,7 +3120,7 @@ fn cmd_note(args: NoteArgs, json: bool) -> Result<(), Box<dyn std::error::Error>
     if task_ops::note_wants_curation(resulting, soft_limit) {
         notice.warnings.push(format!(
             "{} note is {}, past the {} soft limit (limits.note_soft_max_bytes) — \
-             `fr check` reports it as an error until it is edited down",
+             `fr check` reports it until it is edited down",
             args.id,
             ByteSize(resulting as u64).human(),
             ByteSize(soft_limit.unwrap_or(0) as u64).human(),

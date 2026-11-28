@@ -1701,65 +1701,72 @@ fn a_note_past_the_soft_limit_warns_and_still_writes() {
         "the write went through, warning or not"
     );
 
-    // And the same note is an *error* from check, not a warning — the finding
-    // has to be cleared rather than lived with.
+    // Check reports the note as a warning: it is still said out loud, but a
+    // long note fails nothing, so check stays usable as a pre-commit gate.
     let (stdout, _, ok) = run_fr(tmp.path(), &["check"]);
     assert!(
         stdout.contains("note_soft_max_bytes"),
         "check should report the note: {stdout}"
     );
-    assert!(!ok, "an oversize note fails check: {stdout}");
+    assert!(
+        ok,
+        "a note past the soft limit does not fail check: {stdout}"
+    );
 }
 
-/// The two thresholds are independent, and the only question the soft one asks
-/// is whether the note is longer than it. Raising it above `note_max_bytes`
-/// therefore stops reporting the *band between the two* and keeps reporting
-/// everything above itself — which is the half that matters, because a note only
-/// gets past the cap by predating it and nothing trims it afterwards. A project
-/// can carry dormant 140 KB notes indefinitely, and a soft limit above the cap
-/// must still name them.
+/// A note past `note_max_bytes` fails check, whatever the soft limit says — the
+/// condition `fr note` enforces, so a gate can rely on check's exit status
+/// rather than carry its own copy of the cap. One finding per note: the cap
+/// error replaces the soft-limit warning rather than joining it.
 #[test]
-fn a_soft_limit_above_the_cap_still_reports_notes_above_itself() {
+fn a_note_past_the_cap_fails_check_whatever_the_soft_limit() {
     let tmp = tempfile::TempDir::new().unwrap();
     create_test_project(tmp.path());
 
-    // Written while the default cap was in force, then the limits tighten
-    // around it: the shape of a note that predates its project's settings, and
-    // that the non-increasing rule will now leave at exactly this length until
-    // someone rewrites it.
+    // Written under the default cap, then the cap tightens around it: the
+    // shape of a note that predates its project's settings.
     run_fr_ok(tmp.path(), &["note", "M-001", &"x".repeat(400)]);
     let path = tmp.path().join("frame/project.toml");
     let base = fs::read_to_string(&path).unwrap();
-    let set_limits = |soft: &str| {
+    for soft in ["100", "10000", "\"off\""] {
         fs::write(
             &path,
             format!("{base}\n[limits]\nnote_max_bytes = 200\nnote_soft_max_bytes = {soft}\n"),
         )
         .unwrap();
-    };
+        let (stdout, _, ok) = run_fr(tmp.path(), &["check"]);
+        assert!(
+            !ok,
+            "soft = {soft}: a note past the cap fails check: {stdout}"
+        );
+        assert!(
+            stdout.contains("limits.note_max_bytes"),
+            "soft = {soft}: the error names the cap: {stdout}"
+        );
+        assert!(
+            !stdout.contains("note_soft_max_bytes"),
+            "soft = {soft}: no second finding for the same note: {stdout}"
+        );
 
-    // Both above the 200-byte cap, so both are notes frame would refuse to
-    // grow. The soft limit is what decides, and it decides them differently.
-    set_limits("10000");
-    let (stdout, _, _) = run_fr(tmp.path(), &["check"]);
-    assert!(
-        !stdout.contains("note_soft_max_bytes"),
-        "400 bytes is inside the band between the cap and the soft limit, so \
-         check says nothing about it: {stdout}"
-    );
+        let (json, _, _) = run_fr(tmp.path(), &["check", "--json"]);
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let errors = doc["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|e| e["type"] == "note_over_cap"
+                && e["limit_bytes"] == 200
+                && e["note_bytes"] == 400),
+            "soft = {soft}: {json}"
+        );
+    }
 
-    set_limits("300");
+    // The cap switched off silences the finding along with the write guard.
+    fs::write(
+        &path,
+        format!("{base}\n[limits]\nnote_max_bytes = \"off\"\nnote_soft_max_bytes = \"off\"\n"),
+    )
+    .unwrap();
     let (stdout, _, ok) = run_fr(tmp.path(), &["check"]);
-    assert!(
-        stdout.contains("note_soft_max_bytes"),
-        "the note is past the soft limit and must be reported, even though the \
-         soft limit sits above the cap: {stdout}"
-    );
-    assert!(!ok, "and it is an error, so check fails: {stdout}");
-
-    // Neither setting touched the cap, which still refuses to grow the note.
-    let (_, stderr, ok) = run_fr(tmp.path(), &["note", "M-001", "one more line"]);
-    assert!(!ok, "the cap still refuses an append: {stderr}");
+    assert!(ok, "both limits off: nothing to report: {stdout}");
 }
 
 /// Only `"off"` silences the finding outright. A note far past every limit is
@@ -2133,7 +2140,9 @@ fn an_oversize_note_does_not_block_other_edits() {
     .unwrap();
 
     run_fr_ok(tmp.path(), &["state", "M-001", "done"]);
-    run_fr_ok(tmp.path(), &["check"]);
+    // Check reports the note, without having stopped the edit above.
+    let (stdout, _, ok) = run_fr(tmp.path(), &["check"]);
+    assert!(!ok && stdout.contains("limits.note_max_bytes"), "{stdout}");
 }
 
 #[test]
@@ -10640,7 +10649,7 @@ fn layout_proceeds_past_note_size_findings() {
     create_test_project(tmp.path());
     let path = tmp.path().join("frame/project.toml");
     let mut toml = fs::read_to_string(&path).unwrap();
-    toml.push_str("\n[limits]\nnote_soft_max_bytes = 20\n");
+    toml.push_str("\n[limits]\nnote_max_bytes = 20\n");
     fs::write(&path, toml).unwrap();
     write_track(
         tmp.path(),

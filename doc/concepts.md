@@ -295,7 +295,7 @@ What frame's own commands will not do:
 ```toml
 [limits]
 note_max_bytes = "16KB"    # largest note frame will grow a note to (default: 16KB; 0/"off" disables)
-note_soft_max_bytes = "8KB" # size past which `fr note` warns and `fr check` errors (default: 8KB)
+note_soft_max_bytes = "8KB" # size past which `fr note` and `fr check` warn (default: 8KB)
 note_repeat_bytes = 120    # shortest run of lines an append may not repeat into a note, and
                            # the same threshold `fr check` reports one for holding twice (default: 120)
 track_warn_bytes = "512KB" # `fr check` warns past this much open work in one track (default: 512KB)
@@ -307,21 +307,21 @@ There is no `--force`. Setting `note_max_bytes = 0` (or `"off"`) is the escape h
 
 In the TUI the same rule is enforced at the keystroke: the note field caps at `max(note_max_bytes, the note's length when opened)`, so an oversize note opens intact and can only shrink, and a paste that will not fit is rejected whole rather than clipped to fit — keeping its first N bytes would silently discard the tail.
 
-**A guardrail on authoring, not an invariant on the file.** Markdown is the source of truth and stays hand-editable, and `fr import` is exempt, because importing is how content that predates a limit gets in. No write is ever undone and nothing on disk is truncated to fit; `fr check` does not report a note past `note_max_bytes` as damage, because a note that predates the limit or was hand-written is a supported state.
+**A guardrail on authoring, not an invariant on the file.** Markdown is the source of truth and stays hand-editable, and `fr import` is exempt, because importing is how content that predates a limit gets in. No write is ever undone and nothing on disk is truncated to fit. `fr check` does report a note past `note_max_bytes`, as the error `note_over_cap`, so a pre-commit hook can rely on check's exit status rather than carry its own copy of the number.
 
 **`note_soft_max_bytes` asks for the same curation earlier, where it is cheap.** The cap is a wall: an append arrives, is refused, and whoever sent it now has to read 16 KB of note before they can cut a line — the most expensive possible moment to be asked, and the moment the wall picks. The soft threshold moves the request to where the note is half that size and a paragraph still comes out easily. `fr note` warns on any write that leaves the note past it and writes anyway:
 
 ```
 $ fr note EFF-014 --file finding.md
 EFF-014 note updated
-warning: EFF-014 note is 9.4KB, past the 8KB soft limit (limits.note_soft_max_bytes) — `fr check` reports it as an error until it is edited down
+warning: EFF-014 note is 9.4KB, past the 8KB soft limit (limits.note_soft_max_bytes) — `fr check` reports it until it is edited down
 ```
 
 It fires on a write that *shrank* the note too, if the result is still over — a note over the threshold is over it however it got there, and a curation done in stages should keep being told there is more to do until there isn't.
 
-**`fr check` reports it as an error**, where it says nothing about the cap. The two numbers divide the job: the cap governs frame's own writes, and this one is the judgement, said out loud. It is an error rather than a warning because the condition stays exactly as true as it was until someone rewrites the note, and an advisory nobody ever has to clear is one nobody clears.
+**`fr check` reports it as a warning**, `oversize_note`. A long note fails nothing, and a check that stayed red on every one of them could not gate a commit. A note that reaches the cap is reported as the error `note_over_cap` instead — one finding per note.
 
-The two are **independent — nothing clamps them together**, and the test is only ever "is this note longer than `note_soft_max_bytes`". At the defaults the soft threshold fires at half the cap. Set it equal to `note_max_bytes` and it fires only at the wall. Set it *above* the cap and it stops reporting the band between the two while still reporting everything above itself — which is the part worth keeping, because a note only gets past the cap by predating it, and the non-increasing rule then leaves it exactly that long until someone rewrites it. A project can carry dormant 140 KB notes indefinitely; raising this knob picks which of them to hear about. `0` / `"off"` is the only setting that silences the warning and the finding outright.
+The two are **independent — nothing clamps them together**. At the defaults the soft threshold fires at half the cap; set it equal to `note_max_bytes` and the warning never fires, since the error takes over at the same point. `0` / `"off"` silences the warning and `fr note`'s advisory; the error goes only with `note_max_bytes = "off"`.
 
 The default is 8 KB because that clears the band a note doing its job occupies: a dated investigation record with file:line citations — the thing a note is *for* — runs 2–6 KB. Half the cap rather than nearer it so that what remains above, a further 8 KB, is room enough to keep working in while the curation happens.
 

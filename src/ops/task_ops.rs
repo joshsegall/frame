@@ -399,7 +399,7 @@ pub fn note_write_allowed(current: usize, would_be: usize, limit: Option<usize>)
 /// until there isn't.
 ///
 /// The one chokepoint for both consumers: `fr note`'s advisory warning and
-/// `fr check`'s `oversize_note`. They are the same question asked at write time
+/// `fr check`'s `oversize_note` warning. They are the same question asked at write time
 /// and at read time, and they must not be able to disagree.
 ///
 /// `None` for `limit` is the threshold switched off.
