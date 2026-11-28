@@ -412,6 +412,13 @@ fn report_conflicts(
         eprintln!("other is the one you want, then stage the file to finish the merge");
         return;
     }
+    // A bucket is the same: no task line to mark, so the halt is the record.
+    if report.kind == FileKind::Notes {
+        eprintln!("this bucket keeps our version of each note above, and theirs is in the");
+        eprintln!("recovery log; edit the note by hand if theirs is the one you want (keep the");
+        eprintln!("`## ID` headings as they are), then stage the file to finish the merge");
+        return;
+    }
 
     let marked = task_conflicts.count();
     if marked == 0 {
@@ -483,7 +490,7 @@ fn bare_key(key: &str) -> &str {
 /// `fr merge --resolve` do not walk, so a marker there could be neither reported
 /// nor cleared; or the run was a preview and no file was written at all.
 fn marker_written(kind: FileKind, key: &str, preview: bool) -> bool {
-    !preview && kind != FileKind::Archive && is_task_key(key)
+    !preview && kind != FileKind::Archive && kind != FileKind::Notes && is_task_key(key)
 }
 
 /// The project that owns the file being merged, or where we looked for one.

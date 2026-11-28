@@ -70,6 +70,9 @@ pub enum FileKind {
     /// discarded one side of every archive merge.
     Archive,
     Inbox,
+    /// A note bucket, `frame/notes/<PREFIX>/<bucket>.md`: sections keyed by
+    /// task ID, merged section by section.
+    Notes,
 }
 
 impl FileKind {
@@ -78,6 +81,7 @@ impl FileKind {
             FileKind::Track => "track",
             FileKind::Archive => "archive",
             FileKind::Inbox => "inbox",
+            FileKind::Notes => "notes",
         }
     }
 
@@ -86,6 +90,7 @@ impl FileKind {
         match self {
             FileKind::Track | FileKind::Archive => "task(s)",
             FileKind::Inbox => "item(s)",
+            FileKind::Notes => "note(s)",
         }
     }
 
@@ -96,6 +101,7 @@ impl FileKind {
         match self {
             FileKind::Track | FileKind::Archive => "the text around the tasks",
             FileKind::Inbox => "the text around the items",
+            FileKind::Notes => "the text around the notes",
         }
     }
 
@@ -105,6 +111,7 @@ impl FileKind {
             "track" => Some(FileKind::Track),
             "archive" => Some(FileKind::Archive),
             "inbox" => Some(FileKind::Inbox),
+            "notes" => Some(FileKind::Notes),
             _ => None,
         }
     }
@@ -210,6 +217,16 @@ pub fn kind_for_path(path: &str) -> Option<FileKind> {
         .len()
         .checked_sub(3)
         .and_then(|i| components.get(i));
+
+    // `frame/notes/<PREFIX>/<bucket>.md` — a note bucket. Three levels, so the
+    // great-grandparent is what says it is frame's.
+    let great = components
+        .len()
+        .checked_sub(4)
+        .and_then(|i| components.get(i));
+    if grandparent == Some(&"notes") && great == Some(&"frame") {
+        return Some(FileKind::Notes);
+    }
 
     match (*parent, grandparent) {
         // `frame/tracks/<x>.md` — a live track.
@@ -423,6 +440,114 @@ pub fn merge_inbox_text(base: &str, ours: &str, theirs: &str) -> (String, MergeR
     )
 }
 
+/// Merge three versions of a note bucket, as text.
+///
+/// Section by section, keyed by task ID, with the rules the track merge
+/// applies to a task's note: a side that did not change gives way to one that
+/// did; both changing goes through the same line merge, so edits far apart
+/// combine and two appends at the same point conflict; a change wins over a
+/// removal, and the pair is reported. On conflict ours is kept and the caller
+/// sends theirs to the recovery log — a bucket has no task line to carry a
+/// `conflict:` marker, so the halt carries the decision, as for an archive.
+///
+/// The result is canonical: sections sorted by ID, whatever order either side
+/// had them in. A side with text before its first section cannot be merged
+/// into that form, and the merge declines with ours untouched.
+pub fn merge_notes_text(base: &str, ours: &str, theirs: &str) -> (String, MergeReport) {
+    use crate::parse::bucket::{parse_bucket, serialize_bucket};
+    let (b, o, t) = (parse_bucket(base), parse_bucket(ours), parse_bucket(theirs));
+    let mut report = MergeReport {
+        kind: FileKind::Notes,
+        took_theirs: 0,
+        deleted: 0,
+        took_their_shell: false,
+        conflicts: Vec::new(),
+        superseded: Vec::new(),
+    };
+    if !o.preamble.is_empty() || !t.preamble.is_empty() {
+        report.conflicts.push(Conflict {
+            key: reconcile::SURROUNDING_TEXT_KEY.to_string(),
+            reason: ConflictReason::SurroundingTextDiverged,
+            theirs: theirs.lines().map(str::to_string).collect(),
+        });
+        return (ours.to_string(), report);
+    }
+    let map = |bucket: &crate::parse::bucket::Bucket| {
+        let mut m: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+        for s in &bucket.sections {
+            m.entry(s.id.clone()).or_insert_with(|| s.body.clone());
+        }
+        m
+    };
+    let (bm, om, tm) = (map(&b), map(&o), map(&t));
+    let mut ids: Vec<&String> = om.keys().collect();
+    for id in tm.keys().chain(bm.keys()) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    for id in ids {
+        let (bv, ov, tv) = (bm.get(id), om.get(id), tm.get(id));
+        let pick = if ov == tv {
+            ov.cloned()
+        } else if ov == bv {
+            match tv {
+                Some(_) => report.took_theirs += 1,
+                None => report.deleted += 1,
+            }
+            tv.cloned()
+        } else if tv == bv {
+            ov.cloned()
+        } else {
+            match (ov, tv) {
+                (Some(o), Some(t)) => {
+                    let base_text = bv.map(String::as_str).unwrap_or("");
+                    match reconcile::merge_lines(base_text, o, t) {
+                        Some(merged) => {
+                            report.took_theirs += 1;
+                            Some(merged)
+                        }
+                        None => {
+                            report.conflicts.push(Conflict {
+                                key: id.clone(),
+                                reason: ConflictReason::BothEdited,
+                                theirs: t.lines().map(str::to_string).collect(),
+                            });
+                            Some(o.clone())
+                        }
+                    }
+                }
+                (Some(o), None) => {
+                    report.conflicts.push(Conflict {
+                        key: id.clone(),
+                        reason: ConflictReason::EditedAndDeleted,
+                        theirs: Vec::new(),
+                    });
+                    Some(o.clone())
+                }
+                (None, Some(t)) => {
+                    report.took_theirs += 1;
+                    report.conflicts.push(Conflict {
+                        key: id.clone(),
+                        reason: ConflictReason::DeletedAndEdited,
+                        theirs: t.lines().map(str::to_string).collect(),
+                    });
+                    Some(t.clone())
+                }
+                (None, None) => None,
+            }
+        };
+        if let Some(v) = pick {
+            out.push((id.clone(), v));
+        }
+    }
+
+    let eol = if ours.is_empty() { t.eol } else { o.eol };
+    (serialize_bucket(&out, eol).unwrap_or_default(), report)
+}
+
 pub fn merge_text(
     kind: FileKind,
     base: &str,
@@ -434,6 +559,7 @@ pub fn merge_text(
         FileKind::Track => merge_track_text(base, ours, theirs, stamp),
         FileKind::Archive => merge_archive_text(base, ours, theirs, stamp),
         FileKind::Inbox => merge_inbox_text(base, ours, theirs),
+        FileKind::Notes => merge_notes_text(base, ours, theirs),
     };
 
     if report.conflicts.is_empty() {
@@ -623,6 +749,7 @@ mod tests {
     /// resolve to. Adding a routed pattern without adding it here fails
     /// `every_routed_pattern_has_a_kind` below.
     const ROUTED: &[(&str, FileKind)] = &[
+        ("frame/notes/*/*.md", FileKind::Notes),
         ("frame/tracks/*.md", FileKind::Track),
         ("frame/archive/*.md", FileKind::Archive),
         ("frame/archive/_tracks/*.md", FileKind::Track),
@@ -1430,6 +1557,109 @@ mod tests {
         }
         text.push_str("\n## Done\n");
         text
+    }
+
+    fn bucket(sections: &[(&str, &[&str])]) -> String {
+        let pairs: Vec<(String, String)> = sections
+            .iter()
+            .map(|(id, lines)| (id.to_string(), lines.join("\n")))
+            .collect();
+        crate::parse::bucket::serialize_bucket(&pairs, crate::parse::LineEnding::Lf)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_bucket_merges_edits_to_different_notes() {
+        let base = bucket(&[("BAC-1", &["one"]), ("BAC-2", &["two"])]);
+        let ours = bucket(&[("BAC-1", &["one, ours"]), ("BAC-2", &["two"])]);
+        let theirs = bucket(&[
+            ("BAC-1", &["one"]),
+            ("BAC-2", &["two, theirs"]),
+            ("BAC-3", &["new"]),
+        ]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        assert!(report.is_clean(), "{:?}", report.conflicts);
+        assert_eq!(
+            merged,
+            bucket(&[
+                ("BAC-1", &["one, ours"]),
+                ("BAC-2", &["two, theirs"]),
+                ("BAC-3", &["new"])
+            ])
+        );
+    }
+
+    #[test]
+    fn a_bucket_merges_one_note_edited_far_apart() {
+        let base = bucket(&[("BAC-1", &["intro", "middle", "tail"])]);
+        let ours = bucket(&[("BAC-1", &["intro", "middle", "tail", "appended by us"])]);
+        let theirs = bucket(&[("BAC-1", &["intro, corrected", "middle", "tail"])]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        assert!(report.is_clean(), "{:?}", report.conflicts);
+        assert!(merged.contains("intro, corrected") && merged.contains("appended by us"));
+    }
+
+    /// The track merge's `two_notes_appended_at_once_still_conflict`, for a
+    /// bucket: the same rule, so the same answer.
+    #[test]
+    fn two_appends_to_one_note_in_a_bucket_still_conflict() {
+        let base = bucket(&[("BAC-1", &["shared history"])]);
+        let ours = bucket(&[("BAC-1", &["shared history", "ours found it"])]);
+        let theirs = bucket(&[("BAC-1", &["shared history", "theirs found it"])]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+        assert_eq!(report.conflicts[0].reason, ConflictReason::BothEdited);
+        assert_eq!(report.conflicts[0].key, "BAC-1");
+        assert!(merged.contains("ours found it") && !merged.contains("theirs found it"));
+        assert!(!merged.contains("<<<<<<<"));
+    }
+
+    #[test]
+    fn a_change_wins_over_a_removal_and_is_reported() {
+        let base = bucket(&[("BAC-1", &["x"]), ("BAC-2", &["y"])]);
+        let ours = bucket(&[("BAC-1", &["x, edited"])]);
+        let theirs = bucket(&[("BAC-2", &["y, edited"])]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        assert!(
+            merged.contains("x, edited") && merged.contains("y, edited"),
+            "{merged}"
+        );
+        let reasons: Vec<ConflictReason> = report.conflicts.iter().map(|c| c.reason).collect();
+        assert!(reasons.contains(&ConflictReason::EditedAndDeleted));
+        assert!(reasons.contains(&ConflictReason::DeletedAndEdited));
+    }
+
+    #[test]
+    fn a_note_added_on_both_sides_with_the_same_text_is_kept_once() {
+        let base = bucket(&[("BAC-1", &["x"])]);
+        let both = bucket(&[("BAC-1", &["x"]), ("BAC-2", &["same"])]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &both, &both, STAMP);
+        assert!(report.is_clean());
+        assert_eq!(merged, both);
+    }
+
+    #[test]
+    fn a_note_removed_on_one_side_only_is_removed() {
+        let base = bucket(&[("BAC-1", &["x"]), ("BAC-2", &["y"])]);
+        let ours = base.clone();
+        let theirs = bucket(&[("BAC-1", &["x"])]);
+        let (merged, report) = merge_text(FileKind::Notes, &base, &ours, &theirs, STAMP);
+        assert!(report.is_clean());
+        assert_eq!(merged, theirs);
+    }
+
+    #[test]
+    fn a_bucket_path_merges_as_notes() {
+        assert_eq!(
+            kind_for_path("frame/notes/BAC/b-0200.md"),
+            Some(FileKind::Notes)
+        );
+        assert_eq!(
+            kind_for_path("sub/frame/notes/BAC/0000.md"),
+            Some(FileKind::Notes)
+        );
+        assert_eq!(kind_for_path("frame/notes/0000.md"), None);
+        assert_eq!(kind_for_path("other/notes/BAC/0000.md"), None);
     }
 
     /// `BAC-b125` / `BAC-b150`: both appended to the note, at the same point, in

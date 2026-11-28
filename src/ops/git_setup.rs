@@ -93,6 +93,7 @@ pub(crate) fn attribute_lines(frame_rel: &str) -> Vec<String> {
         format!("{frame_rel}/archive/*.md merge={DRIVER_NAME}"),
         format!("{frame_rel}/archive/_tracks/*.md merge={DRIVER_NAME}"),
         format!("{frame_rel}/inbox.md merge={DRIVER_NAME}"),
+        format!("{frame_rel}/notes/*/*.md merge={DRIVER_NAME}"),
     ]
 }
 
@@ -687,10 +688,11 @@ frame-other/.actor
     #[test]
     fn attributes_are_added_when_absent() {
         let plan = planned_gitattributes("", "frame", None).unwrap();
-        assert_eq!(plan.added.len(), 4);
+        assert_eq!(plan.added.len(), 5);
         assert!(plan.removed.is_empty());
         assert!(plan.content.contains("frame/tracks/*.md merge=frame"));
         assert!(plan.content.contains("frame/inbox.md merge=frame"));
+        assert!(plan.content.contains("frame/notes/*/*.md merge=frame"));
     }
 
     #[test]

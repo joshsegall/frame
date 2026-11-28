@@ -1229,7 +1229,8 @@ const CASES: &[Case] = &[
                 "sub/frame/tracks/*.md merge=frame\n\
                  sub/frame/archive/*.md merge=frame\n\
                  sub/frame/archive/_tracks/*.md merge=frame\n\
-                 sub/frame/inbox.md merge=frame\n",
+                 sub/frame/inbox.md merge=frame\n\
+                 sub/frame/notes/*/*.md merge=frame\n",
             )
             .unwrap();
             Built::Ok
@@ -1242,7 +1243,8 @@ const CASES: &[Case] = &[
                 "paths",
                 Match::Eq(
                     "frame/tracks/sample.md,frame/archive/sample.md,\
-                     frame/archive/_tracks/sample.md,frame/inbox.md",
+                     frame/archive/_tracks/sample.md,frame/inbox.md,\
+                     frame/notes/sample/sample.md",
                 ),
             )],
         )],
@@ -1918,7 +1920,8 @@ fn route_merge_attributes(dir: &Path) {
         "frame/tracks/*.md merge=frame\n\
          frame/archive/*.md merge=frame\n\
          frame/archive/_tracks/*.md merge=frame\n\
-         frame/inbox.md merge=frame\n",
+         frame/inbox.md merge=frame\n\
+         frame/notes/*/*.md merge=frame\n",
     )
     .unwrap();
 }

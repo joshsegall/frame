@@ -21,6 +21,8 @@ All notable changes to frame will be documented in this file.
 
 - **`fr check` warns about an archive file past `limits.track_warn_bytes`**, and about a bucket past it (the fix is a smaller `--width`). For an inline project whose oversize track or archive is mostly notes, the warning suggests `fr layout notes external`.
 
+- **The merge driver merges note buckets.** `fr git setup` routes `frame/notes/*/*.md` to it, and merges them section by section, keyed by task ID, with the rules it already applies to a task's note: edits far apart combine, two appends at the same point conflict, a change wins over a removal and is reported. A conflict keeps ours, writes theirs to the recovery log and fails the merge. Existing clones report `merge_routing_broken` for the new pattern until `fr git setup` is run again.
+
 - **`format` in `project.toml`.** A project converted to external notes declares `format = 2`, and a binary that sees a format newer than it understands refuses to write to the project. Reads still work.
 
 - **The TUI opens archived tasks, read-only.** `Enter` on an archive result in project search (`S`), and `J` with the ID of a task that is only in an archive, open it in the detail layout with a breadcrumb naming the archive file. Only reading is bound; edit and state keys say the task is read-only, and `Esc` returns to where it was opened from.

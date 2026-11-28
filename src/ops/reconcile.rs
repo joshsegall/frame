@@ -1530,7 +1530,7 @@ fn merge_note_field(base: &[Metadata], ours: &[Metadata], theirs: &[Metadata]) -
 /// invents text. That is what keeps it transparent to
 /// [`crate::ops::merge_files`]'s audit: a merged note holds both sides' added
 /// lines verbatim, so nothing has to be excused for it.
-fn merge_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
+pub(crate) fn merge_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
     // **Each side is terminated first, and it is not cosmetic.** The differ
     // splits lines keeping their terminators, and a note is stored without a
     // trailing one — so the moment either side appends, the ancestor's last line
