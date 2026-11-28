@@ -11,7 +11,6 @@ mod select;
 mod tracks;
 mod triage;
 
-#[cfg(test)]
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -49,12 +48,34 @@ pub use common::{multiline_selection_range, selection_cols_for_line};
 pub use recent::{RecentEntry, build_recent_entries};
 
 /// Handle a key event in the current mode
+/// The layout-change dialog's keys: `Enter` or `r` reloads, `Ctrl+Q` quits,
+/// and everything else does nothing. There is no way to keep working in the
+/// old layout.
+fn handle_layout_change_key(app: &mut App, key: KeyEvent) {
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.should_quit = true;
+        }
+        (KeyCode::Enter, _) | (KeyCode::Char('r'), _) | (KeyCode::Char('R'), _) => {
+            app.reload_after_layout_change();
+        }
+        _ => {}
+    }
+}
+
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     // Ignore bare modifier key presses (Shift, Ctrl, Alt, etc.)
     if matches!(key.code, KeyCode::Modifier(_)) {
         return;
     }
     app.show_startup_hints = false;
+
+    // The notes layout changed underneath the session: the dialog is the only
+    // thing that takes input until the project is reloaded.
+    if app.layout_change.is_some() {
+        handle_layout_change_key(app, key);
+        return;
+    }
 
     // Recovery log overlay intercepts all input
     if app.show_recovery_log {
@@ -89,7 +110,7 @@ fn single_line(text: &str) -> String {
 }
 
 pub fn handle_paste(app: &mut App, text: &str) {
-    if text.is_empty() {
+    if text.is_empty() || app.layout_change.is_some() {
         return;
     }
     match app.mode {

@@ -1415,6 +1415,34 @@ fn is_permanent(error: &str) -> bool {
 }
 
 /// Main application state
+/// The notes layout changed underneath a running session: the layout command
+/// ran, or `git pull`/`checkout` brought in a converted `project.toml`.
+///
+/// **No byte is written in the old layout after this is set.** Every save path
+/// re-reads the settings under the lock and refuses on a mismatch; this is
+/// what the refusal leaves behind for the dialog to show.
+#[derive(Debug, Clone)]
+pub struct LayoutChange {
+    /// The layout this session loaded, for the message.
+    pub from: String,
+    /// The layout on disk now.
+    pub to: String,
+    /// What this session held that had not reached a file, by name. It went
+    /// to the recovery log — not `.rescue/`, whose copies are meant to be
+    /// moved back into place, which would undo the conversion.
+    pub logged: Vec<String>,
+    /// A layout command that was interrupted and is still pending in
+    /// `frame/.inflight`. Reload waits until it is finished.
+    pub pending: Option<String>,
+}
+
+/// The notes layout and `format` a session loaded a project in.
+pub type LoadedLayout = (crate::model::config::NotesSettings, Option<u32>);
+
+/// The error a save returns once the notes layout has changed underneath the
+/// session. Never recorded as a save failure — see [`App::layout_unchanged`].
+const LAYOUT_CHANGED: &str = "the notes layout changed; reload the project";
+
 pub struct App {
     pub project: Project,
     pub view: View,
@@ -1519,6 +1547,13 @@ pub struct App {
     /// accumulated since. What this set exists for is the one path that *can*
     /// lose it: an external reload replacing a track that never got written.
     pub unsaved: BTreeMap<SaveTarget, UnsavedFile>,
+    /// The notes layout and format this session loaded the project in. Every
+    /// save compares `project.toml` against it under the lock, and writes
+    /// nothing if another process changed it.
+    pub loaded_layout: LoadedLayout,
+    /// Set when the notes layout changed underneath this session. Saving has
+    /// stopped and a dialog offers Reload; nothing else is possible.
+    pub layout_change: Option<LayoutChange>,
     /// `frame/` could not be written to at startup. Cleared by the first
     /// successful save, so a project that becomes writable mid-session recovers
     /// without a restart.
@@ -1674,6 +1709,7 @@ impl App {
 
         let theme = Theme::from_config(&project.config.ui);
         let note_wrap = project.config.ui.note_wrap;
+        let loaded_layout = (project.config.notes.effective(), project.config.format);
 
         // Read-only: surface which clone we're on; never claims a token.
         let actor_token = crate::io::actors::read_actor_token(&project.frame_dir);
@@ -1757,6 +1793,8 @@ impl App {
             ref_ignored: HashSet::new(),
             ref_ignored_key: Vec::new(),
             unsaved: BTreeMap::new(),
+            loaded_layout,
+            layout_change: None,
             frame_unwritable: false,
             project_gone_since: None,
             baselines: HashMap::new(),
@@ -3319,6 +3357,9 @@ impl App {
 
     /// Write the inbox. **Assumes the project lock is held.**
     fn save_inbox_locked(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.layout_unchanged() {
+            return Err(LAYOUT_CHANGED.into());
+        }
         let path = self.project.frame_dir.join("inbox.md");
         self.absorb_external_change(&SaveTarget::Inbox, &path);
         let inbox = self.project.inbox.as_ref().ok_or("no inbox loaded")?;
@@ -3330,6 +3371,9 @@ impl App {
 
     /// Write one track. **Assumes the project lock is held.**
     fn save_track_locked(&mut self, track_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.layout_unchanged() {
+            return Err(LAYOUT_CHANGED.into());
+        }
         let file = self
             .track_file(track_id)
             .ok_or("track not found")?
@@ -3417,6 +3461,11 @@ impl App {
     /// all, and a file failing for an hour is still one entry rather than a
     /// hundred crowding out everything else in the log.
     fn record_save_failure(&mut self, target: SaveTarget, e: &dyn std::fmt::Display) {
+        // After a layout change nothing is retried: what this session held is
+        // already in the recovery log, and the dialog says so.
+        if self.layout_change.is_some() {
+            return;
+        }
         // What the status bar shows, what `is_permanent` reads, and what the
         // log's `Error:` field holds are all one line — see [`one_line`]. The
         // full text still reaches the log, in the body.
@@ -3761,6 +3810,9 @@ impl App {
     /// from the ancestor text, which carries the comments the file had when we
     /// last agreed with it, rather than from the struct.
     fn save_config_locked(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.layout_unchanged() {
+            return Err(LAYOUT_CHANGED.into());
+        }
         let frame_dir = self.project.frame_dir.clone();
         let ancestor = self.baselines.get(&SaveTarget::Config).cloned();
         let parse = |text: &str| toml::from_str::<crate::model::ProjectConfig>(text).ok();
@@ -4127,6 +4179,166 @@ impl App {
         }
     }
 
+    /// The notes layout `project.toml` declares now, its format, and a layout
+    /// command still pending in `frame/.inflight`. `None` when the config
+    /// cannot be read — reported elsewhere, and no reason to stop the session.
+    fn layout_on_disk(&self) -> Option<(LoadedLayout, Option<String>)> {
+        let text = std::fs::read_to_string(self.project.frame_dir.join("project.toml")).ok()?;
+        let config: crate::model::ProjectConfig = toml::from_str(&text).ok()?;
+        let pending = crate::io::inflight::read(&self.project.frame_dir).and_then(|m| {
+            matches!(
+                m.operation,
+                crate::io::inflight::Operation::NotesLayout { .. }
+            )
+            .then_some(m.command)
+        });
+        Some(((config.notes.effective(), config.format), pending))
+    }
+
+    /// Whether this session may still write: the notes layout on disk is the
+    /// one it loaded. If not, stop saving and show the dialog.
+    ///
+    /// **Called with the project lock held, before every save** — that is
+    /// what makes it a guarantee rather than a race. The layout command holds
+    /// the lock for its whole run, so a save either finishes before it starts
+    /// or sees its result here. The file watcher calls it too, which only makes
+    /// the dialog appear sooner.
+    pub fn layout_unchanged(&mut self) -> bool {
+        if self.layout_change.is_some() {
+            if let Some(((_, _), pending)) = self.layout_on_disk()
+                && let Some(lc) = self.layout_change.as_mut()
+            {
+                lc.pending = pending;
+            }
+            return false;
+        }
+        let Some((now, pending)) = self.layout_on_disk() else {
+            return true;
+        };
+        if now == self.loaded_layout && pending.is_none() {
+            return true;
+        }
+        self.enter_layout_change(now.0, pending);
+        false
+    }
+
+    /// Stop saving, set aside everything this session has not written, and
+    /// raise the dialog.
+    fn enter_layout_change(
+        &mut self,
+        to: crate::model::config::NotesSettings,
+        pending: Option<String>,
+    ) {
+        let mut logged = Vec::new();
+        let targets: Vec<SaveTarget> = self.unsaved.keys().cloned().collect();
+        for target in targets {
+            let content = match &target {
+                SaveTarget::Track(id) => Self::find_track_in_project(&self.project, id)
+                    .map(Self::track_with_notes_inline),
+                SaveTarget::Inbox => self
+                    .project
+                    .inbox
+                    .as_ref()
+                    .map(crate::parse::serialize_inbox),
+                SaveTarget::Config => toml::to_string_pretty(&self.project.config).ok(),
+            };
+            let name = self.display_name(&target);
+            crate::io::recovery::log_recovery(
+                &self.project.frame_dir,
+                crate::io::recovery::RecoveryEntry {
+                    timestamp: chrono::Utc::now(),
+                    category: crate::io::recovery::RecoveryCategory::Write,
+                    description: format!("unsaved {name} when the notes layout changed"),
+                    fields: vec![("Target".to_string(), name.clone())],
+                    body: content.unwrap_or_default(),
+                },
+            );
+            logged.push(name);
+        }
+        if self.mode == Mode::Edit && !self.edit_buffer.trim().is_empty() {
+            crate::io::recovery::log_recovery(
+                &self.project.frame_dir,
+                crate::io::recovery::RecoveryEntry {
+                    timestamp: chrono::Utc::now(),
+                    category: crate::io::recovery::RecoveryCategory::Write,
+                    description: "text being edited when the notes layout changed".to_string(),
+                    fields: Vec::new(),
+                    body: self.edit_buffer.clone(),
+                },
+            );
+            logged.push("the text being edited".to_string());
+        }
+        // Nothing retries, nothing is rescued: all of it is in the log now, in
+        // a form that cannot be copied back over the new layout.
+        self.unsaved.clear();
+        self.pending_moves.clear();
+        self.mode = Mode::Navigate;
+        self.edit_target = None;
+        self.autocomplete = None;
+        self.layout_change = Some(LayoutChange {
+            from: self.loaded_layout.0.to_string(),
+            to: to.to_string(),
+            logged,
+            pending,
+        });
+    }
+
+    /// Reload the project from disk in its new layout, keeping the view,
+    /// cursor and expanded state where they still apply. Refused, with the
+    /// dialog left up, while a layout command is still pending.
+    pub fn reload_after_layout_change(&mut self) {
+        // Asked again: the pending command may have finished since the dialog
+        // went up, or one may have appeared.
+        let pending = self.layout_on_disk().and_then(|(_, p)| p);
+        if let Some(lc) = self.layout_change.as_mut() {
+            lc.pending = pending.clone();
+        }
+        if pending.is_some() {
+            return;
+        }
+        let project = match crate::io::project_io::load_project(&self.project.root) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_message = Some(format!("could not reload: {e}"));
+                self.status_is_error = true;
+                return;
+            }
+        };
+        save_ui_state(self);
+        let label = self.worktree_label.take();
+        let kitty = self.kitty_enabled;
+        *self = App::new(project);
+        self.watcher_needs_restart = true;
+        self.worktree_label = label;
+        self.kitty_enabled = kitty;
+        restore_ui_state(self);
+        self.status_message = Some(format!("reloaded: notes are {}", self.loaded_layout.0));
+        self.status_is_error = false;
+    }
+
+    /// A track as inline markdown with every note written under its task,
+    /// whichever file it came from: the form unsaved work is logged in.
+    fn track_with_notes_inline(track: &Track) -> String {
+        let mut copy = track.clone();
+        for node in copy.nodes.iter_mut() {
+            if let crate::model::track::TrackNode::Section { tasks, .. } = node {
+                fn mark(tasks: &mut [Task]) {
+                    for t in tasks.iter_mut() {
+                        if t.metadata
+                            .iter()
+                            .any(|m| matches!(m, crate::model::Metadata::Note(_)))
+                        {
+                            t.dirty = true;
+                        }
+                        mark(&mut t.subtasks);
+                    }
+                }
+                mark(tasks);
+            }
+        }
+        crate::parse::serialize_track(&copy)
+    }
+
     pub fn with_project_lock(&mut self, f: impl FnOnce(&mut Self)) -> bool {
         let lock = match FileLock::acquire_default(&self.project.frame_dir) {
             Ok(lock) => lock,
@@ -4140,6 +4352,9 @@ impl App {
         if let Err(e) = self.config_is_readable() {
             self.status_message = Some(format!("{e} — nothing was changed"));
             self.status_is_error = true;
+            return false;
+        }
+        if !self.layout_unchanged() {
             return false;
         }
         self.lock_held = true;
@@ -4477,7 +4692,13 @@ impl App {
 
     /// Reload changed files from disk. Returns the edit target's task_id if it was externally modified.
     pub fn reload_changed_files(&mut self, paths: &[std::path::PathBuf]) -> Option<String> {
+        // A changed notes layout means none of these files can be read the
+        // way this session reads them; the dialog takes over.
+        if !self.layout_unchanged() {
+            return None;
+        }
         let mut edited_task_conflict = None;
+        let mut buckets_changed = false;
 
         // Determine which task is being edited (if any)
         let editing_task_id = match &self.edit_target {
@@ -4539,6 +4760,14 @@ impl App {
                 self.reload_config(path);
                 continue;
             }
+            // A note bucket: handled after the loop, once per batch.
+            if rel_path
+                .as_deref()
+                .is_some_and(|r| r.starts_with(&format!("{}/", crate::model::notes::NOTES_DIR)))
+            {
+                buckets_changed = true;
+                continue;
+            }
             if let Some((track_id, _track_file)) =
                 resolve_track_for_path(&self.project.config.tracks, &file_name, rel_path.as_deref())
                 && let Ok(text) = std::fs::read_to_string(path)
@@ -4591,6 +4820,27 @@ impl App {
                 }
                 // As above: our copy is now theirs, so theirs is the ancestor.
                 self.baselines.insert(target, text);
+            }
+        }
+
+        // Another process changed a note bucket. Every track this session has
+        // nothing unsaved in is re-read with its notes, exactly as a change to
+        // its own file would be; one with unsaved work keeps it, and its next
+        // save merges note by note against what it loaded.
+        if buckets_changed {
+            let ids: Vec<String> = self
+                .project
+                .tracks
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect();
+            for track_id in ids {
+                if !self
+                    .unsaved
+                    .contains_key(&SaveTarget::Track(track_id.clone()))
+                {
+                    self.adopt_track_from_disk(&track_id);
+                }
             }
         }
 
@@ -5992,6 +6242,17 @@ fn run_event_loop(
                 }
                 all_paths.sort();
                 all_paths.dedup();
+
+                // A layout change is checked whoever wrote last: the self-write
+                // suppression below would otherwise swallow a conversion that
+                // landed within a second of our own save.
+                if all_paths.iter().any(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n == "project.toml" || n == crate::io::inflight::MARKER_FILE
+                    })
+                }) {
+                    app.layout_unchanged();
+                }
 
                 // If we saved recently (within 1s), assume this is our own write notification
                 let is_self_write = app
@@ -8887,5 +9148,256 @@ a = "A"
         assert!(text.contains("nonexistent"), "{text}");
         // The good one still landed.
         assert!(app.project.frame_dir.join("tracks/a.md").exists());
+    }
+
+    // --- External notes: layout changes and bucket saves under a session ---
+
+    /// A project on disk with a real `project.toml`, loaded the way the TUI
+    /// loads one.
+    fn notes_project(dir: &std::path::Path, external: bool) -> App {
+        let frame_dir = dir.join("frame");
+        std::fs::create_dir_all(frame_dir.join("tracks")).unwrap();
+        std::fs::write(
+            frame_dir.join("project.toml"),
+            "[project]\nname = \"notes\"\n\n[[tracks]]\nid = \"a\"\nname = \"A\"\n\
+             state = \"active\"\nfile = \"tracks/a.md\"\n\n[ids.prefixes]\na = \"A\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            frame_dir.join("tracks/a.md"),
+            "# A\n\n## Backlog\n\n- [ ] `A-001` One\n  - note: first\n- [ ] `A-002` Two\n  \
+             - note: second\n\n## Done\n",
+        )
+        .unwrap();
+        std::fs::write(frame_dir.join("inbox.md"), "# Inbox\n").unwrap();
+        if external {
+            crate::ops::layout::convert(
+                &frame_dir,
+                crate::model::config::NotesSettings::External { width: 50 },
+                false,
+                u64::MAX,
+            )
+            .unwrap();
+        }
+        App::new(crate::io::project_io::load_project(dir).unwrap())
+    }
+
+    fn note_in_memory(app: &App, id: &str) -> Option<String> {
+        let track = App::find_track_in_project(&app.project, "a")?;
+        let task = crate::ops::task_ops::find_task_in_track(track, id)?;
+        task.metadata.iter().find_map(|m| match m {
+            crate::model::Metadata::Note(n) => Some(n.clone()),
+            _ => None,
+        })
+    }
+
+    fn set_note_in_memory(app: &mut App, id: &str, text: &str) {
+        let track = app.find_track_mut("a").unwrap();
+        crate::ops::task_ops::set_note(track, id, text.to_string(), Default::default()).unwrap();
+    }
+
+    fn snapshot(dir: &std::path::Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for rel in ["project.toml", "tracks/a.md", "notes/A/0000.md"] {
+            out.push((
+                rel.to_string(),
+                std::fs::read_to_string(dir.join("frame").join(rel)).unwrap_or_default(),
+            ));
+        }
+        out
+    }
+
+    /// The layout command runs while the session holds an edit it could not
+    /// save. Nothing is written in the old layout afterwards, the unsaved work
+    /// reaches the recovery log and not `.rescue/`, and the dialog is up.
+    #[test]
+    fn a_layout_change_stops_every_save_and_logs_what_was_unsaved() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = notes_project(tmp.path(), false);
+        set_note_in_memory(&mut app, "A-001", "edited, never saved");
+        app.record_save_failure(SaveTarget::Track("a".into()), &"lock held elsewhere");
+
+        crate::ops::layout::convert(
+            &app.project.frame_dir,
+            crate::model::config::NotesSettings::External { width: 50 },
+            true,
+            u64::MAX,
+        )
+        .unwrap();
+        let converted = snapshot(tmp.path());
+
+        // Every way the session could write.
+        set_note_in_memory(&mut app, "A-002", "another edit");
+        app.save_track_logged("a");
+        app.save_inbox_logged();
+        app.save_config_logged();
+        app.retry_unsaved_saves(true);
+        app.with_project_lock(|_| panic!("ran a write under a changed layout"));
+
+        assert_eq!(
+            snapshot(tmp.path()),
+            converted,
+            "a byte was written in the old layout"
+        );
+        let lc = app.layout_change.as_ref().expect("dialog");
+        assert_eq!(lc.from, "inline");
+        assert_eq!(lc.to, "external, width 50");
+        assert!(lc.logged.iter().any(|l| l.contains('a')), "{:?}", lc.logged);
+        assert!(app.unsaved.is_empty(), "nothing may retry");
+        let log = crate::io::recovery::read_recovery_entries(&app.project.frame_dir, None, None);
+        assert!(
+            log.iter().any(|e| e.body.contains("edited, never saved")),
+            "the unsaved note must be in the recovery log"
+        );
+        assert!(!app.project.frame_dir.join(RESCUE_DIR).exists());
+    }
+
+    /// `git checkout` brings in a converted project.toml: the watcher path
+    /// raises the dialog, keys do nothing (and do not panic), and Reload shows
+    /// the project in the new layout with its notes.
+    #[test]
+    fn a_checkout_that_converts_the_project_raises_the_dialog_and_reload_works() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = notes_project(tmp.path(), false);
+        // What the checkout leaves: the project converted by someone else.
+        crate::ops::layout::convert(
+            &app.project.frame_dir,
+            crate::model::config::NotesSettings::External { width: 50 },
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+        let converted = snapshot(tmp.path());
+        let toml = app.project.frame_dir.join("project.toml");
+        app.reload_changed_files(&[toml, app.project.frame_dir.join("tracks/a.md")]);
+        assert!(app.layout_change.is_some());
+
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Char('u'),
+            KeyCode::Down,
+        ] {
+            crate::tui::input::handle_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        crate::tui::input::handle_paste(&mut app, "pasted");
+        assert_eq!(snapshot(tmp.path()), converted);
+        assert!(app.layout_change.is_some(), "only Reload clears the dialog");
+
+        crate::tui::input::handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.layout_change.is_none());
+        assert!(app.loaded_layout.0.is_external());
+        assert_eq!(note_in_memory(&app, "A-001").as_deref(), Some("first"));
+
+        // And the reloaded session writes in the new layout.
+        set_note_in_memory(&mut app, "A-001", "first, after reload");
+        app.save_track_logged("a");
+        let track = std::fs::read_to_string(app.project.frame_dir.join("tracks/a.md")).unwrap();
+        assert!(!track.contains("note:"), "{track}");
+        let bucket =
+            std::fs::read_to_string(app.project.frame_dir.join("notes/A/0000.md")).unwrap();
+        assert!(bucket.contains("first, after reload"), "{bucket}");
+    }
+
+    /// An interrupted layout command: the dialog names it and Reload waits
+    /// until it is finished.
+    #[test]
+    fn an_interrupted_layout_command_holds_reload_until_it_is_finished() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = notes_project(tmp.path(), false);
+        let frame_dir = app.project.frame_dir.clone();
+        let marker = crate::io::inflight::InFlight::begin(
+            &frame_dir,
+            crate::io::inflight::Operation::NotesLayout {
+                layout: "external".into(),
+                width: Some(50),
+            },
+            "fr layout notes external --width 50",
+        )
+        .unwrap();
+        std::mem::forget(marker);
+        assert!(!app.layout_unchanged());
+        assert_eq!(
+            app.layout_change
+                .as_ref()
+                .and_then(|l| l.pending.clone())
+                .as_deref(),
+            Some("fr layout notes external --width 50")
+        );
+        app.reload_after_layout_change();
+        assert!(
+            app.layout_change.is_some(),
+            "reload must wait for the pending command"
+        );
+
+        // The next fr command finishes it.
+        crate::ops::layout::convert(
+            &frame_dir,
+            crate::model::config::NotesSettings::External { width: 50 },
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+        crate::io::inflight::clear(&frame_dir).unwrap();
+        app.reload_after_layout_change();
+        assert!(app.layout_change.is_none());
+        assert!(app.loaded_layout.0.is_external());
+    }
+
+    /// Spec test 10: a section changed only on disk is kept, one changed only
+    /// here is written, and one changed in both goes to the conflict path.
+    #[test]
+    fn a_bucket_save_merges_note_by_note_with_another_writer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = notes_project(tmp.path(), true);
+        let frame_dir = app.project.frame_dir.clone();
+
+        // Another process edits A-002's note.
+        let mut other = crate::io::project_io::load_project(tmp.path()).unwrap();
+        let track = other.tracks.iter_mut().find(|(id, _)| id == "a").unwrap();
+        crate::ops::task_ops::set_note(
+            &mut track.1,
+            "A-002",
+            "second, theirs".into(),
+            Default::default(),
+        )
+        .unwrap();
+        crate::io::project_io::save_track(&frame_dir, "tracks/a.md", &track.1).unwrap();
+
+        // We edit A-001's.
+        set_note_in_memory(&mut app, "A-001", "first, ours");
+        app.save_track_logged("a");
+        let bucket = std::fs::read_to_string(frame_dir.join("notes/A/0000.md")).unwrap();
+        assert!(bucket.contains("first, ours"), "{bucket}");
+        assert!(bucket.contains("second, theirs"), "{bucket}");
+
+        // Both edit A-001.
+        let mut other = crate::io::project_io::load_project(tmp.path()).unwrap();
+        let track = other.tracks.iter_mut().find(|(id, _)| id == "a").unwrap();
+        crate::ops::task_ops::set_note(
+            &mut track.1,
+            "A-001",
+            "first, theirs again".into(),
+            Default::default(),
+        )
+        .unwrap();
+        crate::io::project_io::save_track(&frame_dir, "tracks/a.md", &track.1).unwrap();
+        set_note_in_memory(&mut app, "A-001", "first, ours again");
+        app.save_track_logged("a");
+        let bucket = std::fs::read_to_string(frame_dir.join("notes/A/0000.md")).unwrap();
+        assert!(
+            bucket.contains("first, theirs again"),
+            "disk kept: {bucket}"
+        );
+        let log = crate::io::recovery::read_recovery_entries(&frame_dir, None, None);
+        assert!(
+            log.iter().any(|e| e.body.contains("first, ours again")),
+            "ours must reach the recovery log"
+        );
+        assert!(app.status_is_error);
     }
 }

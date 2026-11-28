@@ -50,6 +50,13 @@ impl FrameWatcher {
                         {
                             return false;
                         }
+                        // The in-flight marker announces a layout command
+                        // before it changes anything.
+                        if p.file_name().and_then(|n| n.to_str())
+                            == Some(crate::io::inflight::MARKER_FILE)
+                        {
+                            return true;
+                        }
                         // Only care about .md and .toml files
                         matches!(
                             p.extension().and_then(|e| e.to_str()),

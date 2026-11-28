@@ -7,6 +7,7 @@ pub mod detail_view;
 pub mod help_overlay;
 mod helpers;
 pub mod inbox_view;
+pub mod layout_change;
 pub mod prefix_confirm;
 pub mod project_picker;
 pub mod recent_view;
@@ -142,6 +143,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     // Status row
     status_row::render_status_row(frame, app, chunks[2]);
+
+    // The notes layout changed: above everything, since nothing else can be
+    // done until the project is reloaded.
+    if app.layout_change.is_some() {
+        layout_change::render_layout_change(frame, app, frame.area());
+    }
 }
 
 /// Render the triage position-selection popup, if in the SelectPosition step.
