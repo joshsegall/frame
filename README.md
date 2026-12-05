@@ -76,7 +76,14 @@ my-project/
       compiler-infra.md
     archive/
       effects.md          # Done tasks, auto-archived
+    notes/                # Optional: notes kept out of track files
 ```
+
+Notes live inline in the track files by default. When a project's notes
+outgrow them, `fr layout notes external` moves every note into
+`frame/notes/`, so track files hold only the task list; every command and
+the TUI work the same either way. See
+[`doc/format.md`](doc/format.md#external-notes-framenotes).
 
 See [`project.toml`](src/templates/project.toml) for the full configuration
 reference — the template is self-documenting.
@@ -121,7 +128,7 @@ fr mv EFF-010 --track infra
 
 # Maintenance
 fr clean             # Normalize, assign IDs, archive done tasks
-fr check             # Validate deps and file refs
+fr check             # Validate the project; exits non-zero on errors
 ```
 
 ## Using frame with git

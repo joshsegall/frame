@@ -93,7 +93,11 @@ This project uses frame (`fr`) for task management. Tasks live in `frame/`.
 - File findings: `fr inbox "desc" --tag bug` or `fr add <track> "title" --found-from ID`
 - Tag agent-created tasks with `#cc-added`
 - Run `fr clean` after completing work
+- Change files under `frame/` only through `fr` commands, never by editing them
+- Run `fr check` before committing changes under `frame/`; fix anything it reports as an error
 ```
+
+**Why the last two.** Frame's files carry structure a hand edit can break without the file looking wrong: a task moved between sections, a note under a `## ID` heading in a bucket. `fr` keeps that structure consistent, and `fr check` exits non-zero on anything that has to be fixed — including a note past `limits.note_max_bytes` — while reporting judgement calls, like a note past the soft limit, as warnings that do not fail it.
 
 ## Workflow
 
