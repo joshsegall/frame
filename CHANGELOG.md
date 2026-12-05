@@ -2,7 +2,7 @@
 
 All notable changes to frame will be documented in this file.
 
-## Unreleased
+## v0.3.0 - 2026-12-04
 
 > **Breaking, in one place each — read these five if you script `fr`, parse its JSON, or run `fr check` unattended:**
 > 1. `fr note` exits non-zero on an append that would leave a note over `limits.note_max_bytes` (16 KB) and longer than it was, or that repeats a run of lines the note already holds. There is no `--force`; set the limit to `"off"` for the old behaviour.

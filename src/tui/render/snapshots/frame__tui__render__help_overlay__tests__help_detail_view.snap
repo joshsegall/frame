@@ -23,5 +23,5 @@ expression: output
    │                                      .          Repeat last action    │
    │ Views                                T          Tag colors            │
    │                                                                       │
-   │ [>] frame v0.2.0                          github.com/joshsegall/frame │
+   │ [>] frame v0.3.0                          github.com/joshsegall/frame │
    └ ▼ ────────────────────────────────────────────────────────────────────┘

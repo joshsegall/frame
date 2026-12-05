@@ -23,5 +23,5 @@ expression: output
    │ fb         Blocked only              Other                            │
    │ fp         Parked only               /          Search                │
    │                                                                       │
-   │ [>] frame v0.2.0                          github.com/joshsegall/frame │
+   │ [>] frame v0.3.0                          github.com/joshsegall/frame │
    └ ▼ ────────────────────────────────────────────────────────────────────┘
